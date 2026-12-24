@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.5.2](https://github.com/kanjieater/OmniSave/compare/v1.5.1...v1.5.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **ci:** restore token-safe versioned releases and GHCR publish ([ead890f](https://github.com/kanjieater/OmniSave/commit/ead890f7884ef88ce75210b4b99434998a80af4e))
+* **ci:** restore token-safe versioned releases and GHCR publish ([9c5c48d](https://github.com/kanjieater/OmniSave/commit/9c5c48d40893a593e774d8fd0eb91dea2bff7228))
+* **romm:** RomM 5.5.x compatibility, client removal cleanup, auth backoff, and ZIP normalization ([cfc6090](https://github.com/kanjieater/OmniSave/commit/cfc6090e53f8310cdaafd72199a1553501e00434))
+* **romm:** RomM 5.5.x compatibility, client removal lifecycle, auth backoff, and Switch ZIP normalization ([971aa50](https://github.com/kanjieater/OmniSave/commit/971aa50d07e96ff33dfa64ce9c4f1c59567056c5))
+
 ## [1.5.1](https://github.com/kanjieater/OmniSave/compare/v1.5.0...v1.5.1) (2026-07-07)
 
 
