@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to publish (e.g. v1.5.2)"
+        required: false
 
 jobs:
   publish:
@@ -15,6 +20,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
 
       - uses: docker/setup-buildx-action@v3
 
@@ -23,7 +30,7 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Compute tags & labels
         id: meta
@@ -33,14 +40,18 @@ jobs:
           tags: |
             type=ref,event=branch
             type=ref,event=tag
+            type=raw,value=${{ inputs.tag_name }},enable=${{ inputs.tag_name != '' }}
             type=sha,prefix=sha-
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || inputs.tag_name != '' }}
 
       - name: Compute build version
         id: ver
         run: |
           SHA=$(git rev-parse --short=8 HEAD)
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+          TAG="${{ inputs.tag_name }}"
+          if [[ -n "$TAG" ]]; then
+            echo "value=${TAG} (${SHA})" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
             echo "value=${{ github.ref_name }} (${SHA})" >> $GITHUB_OUTPUT
           else
             echo "value=${SHA}" >> $GITHUB_OUTPUT
