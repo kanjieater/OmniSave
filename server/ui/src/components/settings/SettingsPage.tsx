@@ -75,12 +75,16 @@ function RommServerSection() {
   const hasError = !!connectStatus && connectStatus !== 'ok'
   const active = enabled && !!data?.host && !!data?.has_api_key && !!data?.romm_username && !hasError
 
-  const isDisableMode = active && !connectDirty
+  const isDisableMode = enabled && !connectDirty
   const hasStoredCreds = !!data?.host && !!data?.has_api_key
 
   const mut = useMutation({
-    mutationFn: () => {
-      if (active && !connectDirty)
+    mutationFn: (action?: 'retry' | 'disable') => {
+      if (action === 'disable')
+        return api.setRommServerSettings({ enabled: false })
+      if (action === 'retry')
+        return api.setRommServerSettings({ enabled: true })
+      if (isDisableMode)
         return api.setRommServerSettings({ enabled: false })
       if (connectDirty)
         return api.setRommServerSettings({
@@ -111,7 +115,8 @@ function RommServerSection() {
   const statusDot = (() => {
     if (isLoading) return null
     const partial = enabled && !!data?.host && !data?.has_api_key
-    const color = hasError
+    const showError = enabled && hasError
+    const color = showError
       ? 'bg-[var(--color-error)]'
       : active ? 'bg-[var(--color-success)]'
       : partial ? 'bg-amber-400'
@@ -119,7 +124,7 @@ function RommServerSection() {
     const label = !enabled ? 'Offline'
       : !data?.host ? 'Not configured'
       : !data?.has_api_key ? 'No API key'
-      : hasError ? (CONNECT_STATUS_LABELS[connectStatus] ?? 'Error')
+      : showError ? (CONNECT_STATUS_LABELS[connectStatus] ?? 'Error')
       : 'Online'
     return (
       <span className="inline-flex items-center gap-1.5">
@@ -155,8 +160,11 @@ function RommServerSection() {
                 placeholder="https://romm.example.com"
                 value={host}
                 onChange={(e) => { setHost(e.target.value); setConnectDirty(true) }}
-                onKeyDown={(e) => e.key === 'Enter' && !isDisableMode && !mut.isPending && host && void mut.mutate()}
+                onKeyDown={(e) => e.key === 'Enter' && !isDisableMode && !mut.isPending && host && void mut.mutate(undefined)}
               />
+              <p className="text-[11px] text-[var(--color-text-muted)]">
+                Base RomM URL (no <code className="font-mono">/api</code> suffix needed).
+              </p>
             </div>
             <div className="py-3 flex flex-col gap-1.5">
               <label className="text-xs text-[var(--color-text-muted)]">
@@ -168,37 +176,52 @@ function RommServerSection() {
                 value={apiKey}
                 onChange={(e) => { setApiKey(e.target.value); setConnectDirty(true) }}
                 autoComplete="new-password"
-                onKeyDown={(e) => e.key === 'Enter' && !isDisableMode && !mut.isPending && host && void mut.mutate()}
+                onKeyDown={(e) => e.key === 'Enter' && !isDisableMode && !mut.isPending && host && void mut.mutate(undefined)}
               />
+              <p className="text-[11px] text-[var(--color-text-muted)]">
+                RomM client token scopes: <code className="font-mono">me.read</code>, <code className="font-mono">roms.read</code>, <code className="font-mono">platforms.read</code>, <code className="font-mono">assets.read</code>, <code className="font-mono">assets.write</code>.
+              </p>
             </div>
-            {data?.romm_username && (
+            {data?.romm_username && !hasError && (
               <div className="py-3 flex items-center justify-between gap-2">
                 <span className="text-xs text-[var(--color-text-muted)]">Connected as</span>
                 <span className="text-xs font-[var(--font-weight-medium)] text-[var(--color-text-primary)]">{data.romm_username}</span>
               </div>
             )}
-            <div className="py-3 flex justify-end">
+            <div className="py-3 flex justify-end gap-2">
               {(() => {
                 const buttonDisabled =
                   mut.isPending ||
-                  (!active && !connectDirty && (!data?.host || !data?.has_api_key)) ||
+                  (!isDisableMode && !connectDirty && (!data?.host || !data?.has_api_key)) ||
                   (connectDirty && !host)
                 const label = isDisableMode
                   ? 'Disable RomM'
-                  : (!active && !connectDirty && hasStoredCreds)
+                  : (!enabled && !connectDirty && hasStoredCreds)
                     ? 'Enable RomM'
                     : 'Connect to RomM'
                 return (
-                  <Button
-                    size="sm"
-                    variant={isDisableMode ? 'destructive' : 'default'}
-                    disabled={buttonDisabled}
-                    onClick={() => mut.mutate()}
-                  >
-                    {mut.isPending
-                      ? (isDisableMode ? 'Disabling…' : 'Connecting…')
-                      : label}
-                  </Button>
+                  <>
+                    {enabled && hasError && !connectDirty && hasStoredCreds && (
+                      <Button
+                        size="sm"
+                        variant="default"
+                        disabled={mut.isPending}
+                        onClick={() => mut.mutate('retry')}
+                      >
+                        {mut.isPending && mut.variables === 'retry' ? 'Retrying…' : 'Retry Connection'}
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant={isDisableMode ? 'destructive' : 'default'}
+                      disabled={buttonDisabled}
+                      onClick={() => mut.mutate(undefined)}
+                    >
+                      {mut.isPending && mut.variables !== 'retry'
+                        ? (isDisableMode ? 'Disabling…' : 'Connecting…')
+                        : label}
+                    </Button>
+                  </>
                 )
               })()}
             </div>
@@ -208,16 +231,23 @@ function RommServerSection() {
       {mut.isError && (
         <p className="text-xs text-[var(--color-error)]">{String(mut.error)}</p>
       )}
-      {!mut.isError && mut.data?.romm_connect_status && mut.data.romm_connect_status !== 'ok' && (
-        <div className="flex items-center gap-2 text-xs text-[var(--color-error)]">
-          <AlertCircle size={13} className="shrink-0" />
-          <span>
-            {CONNECT_STATUS_LABELS[mut.data.romm_connect_status] ?? 'Connection error'}
-            {mut.data.romm_connect_detail ? ` — ${mut.data.romm_connect_detail}` : ''}
-            {mut.data.romm_connect_status === 'auth_failed' ? '. Check your API key.' : '. Check server URL.'}
-          </span>
-        </div>
-      )}
+      {(() => {
+        const displayStatus = mut.data?.romm_connect_status || (enabled ? data?.romm_connect_status : '')
+        const displayDetail = mut.data?.romm_connect_status
+          ? mut.data.romm_connect_detail
+          : data?.romm_connect_detail
+        if (mut.isError || !displayStatus || displayStatus === 'ok') return null
+        return (
+          <div className="flex items-center gap-2 text-xs text-[var(--color-error)]">
+            <AlertCircle size={13} className="shrink-0" />
+            <span>
+              {CONNECT_STATUS_LABELS[displayStatus] ?? 'Connection error'}
+              {displayDetail ? ` — ${displayDetail}` : ''}
+              {displayStatus === 'auth_failed' ? '. Check your API key and token scopes.' : '. Check server URL.'}
+            </span>
+          </div>
+        )
+      })()}
     </section>
   )
 }

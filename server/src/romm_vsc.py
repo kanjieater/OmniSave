@@ -18,17 +18,191 @@ Without the inbound record the pull cycle will re-import the same save,
 creating the OmniSave → RomM → OmniSave → … loop.
 """
 
+import io
 import logging
+import lzma
 import pathlib
 import re
+import struct
 import threading
 import time
+import zipfile
+import zlib
 
 import database as db
 import romm_meta
 import titledb
 
 log = logging.getLogger(__name__)
+
+_MIN_SYNTH_SAVE_SIZE = 4 * 1024 * 1024  # 4 MiB floor for synthesized Switch save_data_size
+_MAX_HORIZON_SAVE_SIZE = (
+    4 * 1024 * 1024 * 1024
+)  # 4 GiB upper sanity bound for Switch save_data_size
+_HORIZON_SIZE_ALIGN = 0x4000  # 16 KiB Horizon OS save alignment
+_SAVE_SIZE_ALIGN = 1024 * 1024  # 1 MiB alignment for synthesized sizes
+_MAX_ZIP_PATH_LEN = 767  # Horizon OS FS_MAX_PATH - 2
+_MAX_ZIP32_ENTRIES = 65535
+_MAX_ZIP32_SIZE = 0xFFFFFFFF
+
+
+def _is_safe_archive_path(name: str) -> bool:
+    if not name or len(name.encode("utf-8")) > _MAX_ZIP_PATH_LEN:
+        return False
+    if "\x00" in name or "\\" in name or name.startswith("/") or name.endswith("/"):
+        return False
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return True
+
+
+def _is_sane_horizon_save_size(sz: int, min_bytes: int) -> bool:
+    return (
+        sz >= max(min_bytes, _HORIZON_SIZE_ALIGN)
+        and sz <= _MAX_HORIZON_SAVE_SIZE
+        and sz % _HORIZON_SIZE_ALIGN == 0
+    )
+
+
+def _is_switch_compliant_layout(
+    raw_bytes: bytes, file_entries: list[tuple[zipfile.ZipInfo, str]]
+) -> bool:
+    """Verify raw_bytes matches OmniSaveSwitch's exact non-ZIP64, sorted, LFH==CDH, exact-EOCD layout."""
+    n = len(raw_bytes)
+    if n < 30 or n >= _MAX_ZIP32_SIZE:
+        return False
+    if not raw_bytes.startswith(b"PK\x03\x04") or raw_bytes[-30:-26] != b"PK\x05\x06":
+        return False
+    names = [rel.encode("utf-8") for _, rel in file_entries]
+    if names != sorted(names):
+        return False
+    off = 0
+    for info, rel in file_entries:
+        if off != info.header_offset or off + 30 > n:
+            return False
+        if raw_bytes[off : off + 4] != b"PK\x03\x04":
+            return False
+        lf_flags, lf_method = struct.unpack_from("<HH", raw_bytes, off + 6)
+        lf_crc, lf_csz, lf_usz, lf_nlen, lf_xlen = struct.unpack_from("<IIIHH", raw_bytes, off + 14)
+        if (
+            lf_flags != info.flag_bits
+            or lf_method != 0
+            or lf_crc != info.CRC
+            or lf_csz != info.file_size
+            or lf_usz != info.file_size
+        ):
+            return False
+        name_bytes = rel.encode("utf-8")
+        if lf_nlen != len(name_bytes) or raw_bytes[off + 30 : off + 30 + lf_nlen] != name_bytes:
+            return False
+        off += 30 + lf_nlen + lf_xlen + lf_usz
+    cd_start = off
+    eocd_off = n - 30
+    disk_num, cd_disk, disk_ents, total_ents, cd_sz, cd_off, cmt_len = struct.unpack_from(
+        "<HHHHIIH", raw_bytes, eocd_off + 4
+    )
+    return (
+        disk_num == 0
+        and cd_disk == 0
+        and disk_ents == len(file_entries)
+        and total_ents == len(file_entries)
+        and cd_off == cd_start
+        and cd_sz == eocd_off - cd_start
+        and cmt_len == 8
+    )
+
+
+def _normalize_zip_for_switch(raw_bytes: bytes) -> bytes | None:
+    """Validate and normalize a RomM save ZIP into Switch-compatible ZIP_STORED format.
+
+    OmniSaveSwitch strictly requires:
+      - Uncompressed entries (ZIP_STORED, method 0), no encryption, no data descriptors, no ZIP64.
+      - Safe, unique relative file paths sorted by UTF-8 bytes (matches pack_save/zip_fingerprint).
+      - At least one regular file entry.
+      - A sane 8-byte little-endian save_data_size EOCD comment for first-time save creation.
+
+    Returns raw_bytes untouched when already compliant (preserving SHA-256 dedup),
+    re-packed bytes when conversion is needed, or None if the archive is invalid/unsupported.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin:
+            infos = zin.infolist()
+            file_entries: list[tuple[zipfile.ZipInfo, str]] = []
+            seen_paths: set[str] = set()
+            needs_repack = False
+            total_uncompressed = 0
+
+            for info in infos:
+                if info.flag_bits & 0x0001:  # encrypted
+                    return None
+                if info.is_dir():
+                    needs_repack = True
+                    continue
+                rel = info.filename
+                while rel.startswith("./"):
+                    rel = rel[2:]
+                    needs_repack = True
+                if not _is_safe_archive_path(rel) or rel in seen_paths:
+                    return None
+                seen_paths.add(rel)
+                if info.file_size >= _MAX_ZIP32_SIZE:
+                    return None
+                if info.compress_type != zipfile.ZIP_STORED or (info.flag_bits & ~0x0800):
+                    needs_repack = True
+                total_uncompressed += info.file_size
+                file_entries.append((info, rel))
+
+            if (
+                not file_entries
+                or len(file_entries) > _MAX_ZIP32_ENTRIES
+                or total_uncompressed >= _MAX_ZIP32_SIZE
+            ):
+                return None
+
+            comment = zin.comment
+            has_valid_comment = len(comment) == 8 and _is_sane_horizon_save_size(
+                struct.unpack("<Q", comment)[0], total_uncompressed
+            )
+            if not has_valid_comment:
+                needs_repack = True
+                est = max(
+                    _MIN_SYNTH_SAVE_SIZE,
+                    ((total_uncompressed * 2 + _SAVE_SIZE_ALIGN - 1) // _SAVE_SIZE_ALIGN)
+                    * _SAVE_SIZE_ALIGN,
+                )
+                if est > _MAX_HORIZON_SAVE_SIZE:
+                    return None
+                comment = struct.pack("<Q", est)
+
+            if not needs_repack and _is_switch_compliant_layout(raw_bytes, file_entries):
+                # Verify CRCs even on fast-path so corrupted ZIPs never become HEAD.
+                for info, _ in file_entries:
+                    zin.read(info)
+                return raw_bytes
+
+            file_entries.sort(key=lambda pair: pair[1].encode("utf-8"))
+            out = io.BytesIO()
+            with zipfile.ZipFile(
+                out, "w", compression=zipfile.ZIP_STORED, allowZip64=False
+            ) as zout:
+                for info, rel in file_entries:
+                    zout.writestr(rel, zin.read(info))
+                zout.comment = comment
+            repacked = out.getvalue()
+            return repacked if len(repacked) < _MAX_ZIP32_SIZE else None
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        lzma.LZMAError,
+        struct.error,
+        EOFError,
+        RuntimeError,
+        OSError,
+        ValueError,
+    ):
+        return None
 
 
 # ── Device ID ─────────────────────────────────────────────────────────────────
@@ -43,8 +217,14 @@ def get_user_romm_device_id(conn, user_id: str) -> str:
 
 
 def _load_user_creds(conn, user_id: str) -> bool:
-    """Set thread-local RomM creds for user_id. Returns False if not configured/enabled."""
+    """Set thread-local RomM creds for user_id. Returns False if not configured/enabled/active."""
     if db.get_user_config(conn, user_id, "romm_enabled") == "0":
+        return False
+    device_id = get_user_romm_device_id(conn, user_id)
+    dev_row = conn.execute(
+        "SELECT deleted_at FROM devices WHERE device_id=?", (device_id,)
+    ).fetchone()
+    if dev_row and dev_row["deleted_at"] is not None:
         return False
     host = db.get_user_config(conn, user_id, "romm_host") or ""
     key = db.get_user_config(conn, user_id, "romm_api_key") or ""
@@ -179,18 +359,44 @@ def _pull_for_user(staging_dir, archive_dir, user_id: str) -> None:
         try:
             if not _load_user_creds(conn, user_id):
                 return
+            if romm_meta.is_auth_backed_off(user_id):
+                return
+            auth_gen = romm_meta.get_auth_generation(user_id)
             source_device_id = get_user_romm_device_id(conn, user_id)
             title_map = db.get_romm_title_map(conn, user_id)
+            had_success = False
             for entry in title_map:
                 title_id = entry["title_id"]
                 rom_id = entry["rom_id"]
+                romm_meta._request_local.last_list_saves_error_code = None
+                romm_meta._request_local.last_list_saves_ok = True
                 saves = romm_meta.list_all_saves_for_rom(rom_id)
+                err_code = getattr(romm_meta._request_local, "last_list_saves_error_code", None)
+                if err_code in (401, 403):
+                    log.warning(
+                        "romm_vsc: auth error (HTTP %d) while listing saves — aborting pull cycle user=%s",
+                        err_code,
+                        user_id,
+                    )
+                    romm_meta.record_auth_failure(
+                        conn,
+                        user_id,
+                        f"HTTP {err_code} — check RomM API key",
+                        expected_gen=auth_gen,
+                    )
+                    conn.commit()
+                    return
+                if not getattr(romm_meta._request_local, "last_list_saves_ok", True):
+                    continue
+                had_success = True
                 if not entry["pull_initialized"]:
                     # First observation for this ROM: establish baseline.
                     # Mark all existing saves as already-seen without ingesting.
                     # Mirrors Switch behavior — existing saves don't retroactively sync.
                     baselined = 0
                     for save in saves:
+                        if save.get("missing_from_fs"):
+                            continue
                         ext = (save.get("file_extension") or "").lower()
                         fname = (save.get("file_name") or "").lower()
                         if ext != "zip" and not fname.endswith(".zip"):
@@ -208,6 +414,11 @@ def _pull_for_user(staging_dir, archive_dir, user_id: str) -> None:
                     continue
                 for save in saves:
                     save_id = save["id"]
+                    if save.get("missing_from_fs"):
+                        log.debug(
+                            "romm_vsc: skip missing_from_fs save_id=%d title=%s", save_id, title_id
+                        )
+                        continue
                     ext = (save.get("file_extension") or "").lower()
                     fname = (save.get("file_name") or "").lower()
                     if ext != "zip" and not fname.endswith(".zip"):
@@ -215,14 +426,21 @@ def _pull_for_user(staging_dir, archive_dir, user_id: str) -> None:
                         continue
                     if db.has_romm_sync(conn, user_id, rom_id, save_id, "inbound"):
                         continue
-                    # Skip if no real (non-romm) Switch has this title installed.
+                    # Skip if no real (non-romm, non-deleted) Switch owned by this user has this title.
                     # Without this guard, ingest fans out only to romm:user → push-back loop.
                     # Don't write a romm_save_sync record here — the check is re-evaluated
                     # each cycle so it unblocks automatically when a Switch installs the game.
                     has_real_device = conn.execute(
-                        "SELECT 1 FROM device_installed_games"
-                        " WHERE title_id=? AND device_id NOT LIKE 'romm:%' LIMIT 1",
-                        (title_id,),
+                        "SELECT 1 FROM device_installed_games dig"
+                        " LEFT JOIN devices d ON d.device_id = dig.device_id"
+                        " WHERE dig.title_id=? AND dig.device_id != ?"
+                        " AND dig.device_id NOT LIKE 'romm:%'"
+                        " AND (d.device_id IS NULL OR ("
+                        "   d.deleted_at IS NULL"
+                        "   AND (d.client_type IS NULL OR d.client_type != 'romm')"
+                        "   AND (d.owner_user_id IS NULL OR d.owner_user_id = ?)"
+                        " )) LIMIT 1",
+                        (title_id, source_device_id, user_id),
                     ).fetchone()
                     if not has_real_device:
                         log.info(
@@ -232,13 +450,38 @@ def _pull_for_user(staging_dir, archive_dir, user_id: str) -> None:
                             user_id,
                         )
                         continue
+                    romm_meta._request_local.last_download_error_code = None
                     content = romm_meta.download_save_content(save_id)
+                    dl_err = getattr(romm_meta._request_local, "last_download_error_code", None)
+                    if dl_err in (401, 403):
+                        log.warning(
+                            "romm_vsc: auth error (HTTP %d) while downloading save_id=%d — aborting pull user=%s",
+                            dl_err,
+                            save_id,
+                            user_id,
+                        )
+                        romm_meta.record_auth_failure(
+                            conn,
+                            user_id,
+                            f"HTTP {dl_err} — check RomM API key",
+                            expected_gen=auth_gen,
+                        )
+                        conn.commit()
+                        return
                     if content is None:
+                        continue
+                    normalized = _normalize_zip_for_switch(content)
+                    if normalized is None:
+                        log.warning(
+                            "romm_vsc: skip invalid/unsupported save ZIP save_id=%d title=%s",
+                            save_id,
+                            title_id,
+                        )
                         continue
                     txn_id = processing.ingest_direct(
                         title_id,
                         source_device_id,
-                        content,
+                        normalized,
                         staging_dir,
                         archive_dir,
                         conn,
@@ -261,6 +504,9 @@ def _pull_for_user(staging_dir, archive_dir, user_id: str) -> None:
                             user_id,
                         )
                     time.sleep(0.1)
+            if had_success:
+                romm_meta.record_auth_success(conn, user_id, expected_gen=auth_gen)
+                conn.commit()
         finally:
             conn.close()
     except Exception as exc:

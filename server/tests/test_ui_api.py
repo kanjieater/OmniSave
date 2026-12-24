@@ -2901,9 +2901,11 @@ def test_put_romm_settings_no_index_on_auth_failure(client, monkeypatch):
 
 
 def test_put_romm_settings_toggle_on_triggers_index(client, conn, monkeypatch):
-    """Toggle-on (no credentials in request) triggers index refresh when creds already stored."""
+    """Toggle-on (no credentials in request) verifies stored creds and triggers index refresh."""
     import romm_index as _romm_index
+    import romm_meta as _romm_meta
     import database as _db
+    monkeypatch.setattr(_romm_meta, "refresh_username_cache", _mock_refresh_ok)
     admin_uid = _get_admin_uid(conn)
     _db.set_user_config(conn, admin_uid, "romm_host", "http://romm.local")
     _db.set_user_config(conn, admin_uid, "romm_api_key", "goodkey")

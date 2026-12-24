@@ -119,18 +119,13 @@ function RommProfileRow() {
   const username = data?.romm_username
   const connectStatus = data?.romm_connect_status ?? ''
   const connectDetail = data?.romm_connect_detail ?? ''
-  const hasError = !!connectStatus && connectStatus !== 'ok' && !username
+  const hasError = !!connectStatus && connectStatus !== 'ok'
 
   return (
     <div className="border-t border-[var(--color-border-subtle)] px-[var(--spacing-4)] py-[var(--spacing-3)]">
       <p className="text-xs text-[var(--color-text-muted)] mb-[var(--spacing-2)]">Profile</p>
       {isLoading ? (
         <Skeleton className="h-4 w-28" />
-      ) : username ? (
-        <div className="flex items-center gap-[var(--spacing-2)]">
-          <UserCheck size={14} className="text-[var(--color-success)] shrink-0" />
-          <span className="text-sm text-[var(--color-text-primary)]">{username}</span>
-        </div>
       ) : hasError ? (
         <div className="flex items-center gap-[var(--spacing-2)]">
           <AlertCircle size={14} className="text-[var(--color-error)] shrink-0" />
@@ -138,6 +133,11 @@ function RommProfileRow() {
             {ROMM_STATUS_LABELS[connectStatus] ?? 'Connection error'}
             {connectDetail ? ` (${connectDetail})` : ''}
           </span>
+        </div>
+      ) : username ? (
+        <div className="flex items-center gap-[var(--spacing-2)]">
+          <UserCheck size={14} className="text-[var(--color-success)] shrink-0" />
+          <span className="text-sm text-[var(--color-text-primary)]">{username}</span>
         </div>
       ) : (
         <span className="text-xs text-[var(--color-text-muted)]">Not configured</span>
@@ -275,7 +275,11 @@ function DeviceCard({ device, isOwner }: { device: Device; isOwner: boolean }) {
 
   const del = useMutation({
     mutationFn: () => api.deleteDevice(device.device_id),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['devices'] }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['devices'] })
+      void qc.invalidateQueries({ queryKey: ['rommServerSettings'] })
+      void qc.invalidateQueries({ queryKey: ['dashboard'] })
+    },
   })
 
   const rename = async (name: string) => {

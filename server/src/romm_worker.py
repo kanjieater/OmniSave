@@ -13,6 +13,7 @@ import logging
 import pathlib
 import threading
 import time
+import urllib.error
 
 import database as db
 import romm_index
@@ -25,24 +26,38 @@ _catalog_last_seen: dict[str, frozenset] = {}  # user_id → last known Switch R
 _catalog_check_ts: dict[str, float] = {}  # user_id → last reconcile timestamp
 _CATALOG_RECONCILE_INTERVAL = 300  # safety backstop default: 5 min
 
+_AUTH_BACKOFF_SECONDS = romm_meta._AUTH_BACKOFF_SECONDS
+_auth_backoff_until = romm_meta._auth_backoff_until
 
-def _reconcile_romm_catalog_backstop(conn, user_id: str) -> None:
+
+def clear_auth_backoff(user_id: str | None = None) -> None:
+    """Clear worker auth-failure backoff (for one user or all users)."""
+    romm_meta.clear_auth_backoff(user_id)
+
+
+def _is_auth_error(err_str: str | None) -> bool:
+    if not err_str:
+        return False
+    return err_str.startswith("HTTP 401") or err_str.startswith("HTTP 403")
+
+
+def _reconcile_romm_catalog_backstop(conn, user_id: str, auth_gen: int | None = None) -> bool:
     """Safety backstop: detect RomM catalog drift and trigger re-indexing.
 
     NOT the primary ingestion path — that is romm_index. Only fires
     request_index_refresh(); never mutates romm_title_map directly.
     Throttled to _CATALOG_RECONCILE_INTERVAL seconds per user.
-    Snapshot diff detects both additions and deletions."""
+    Returns False if an auth error (HTTP 401/403) was observed so the caller aborts."""
     now = time.time()
     if now - _catalog_check_ts.get(user_id, 0) < _CATALOG_RECONCILE_INTERVAL:
-        return
+        return True
     _catalog_check_ts[user_id] = now
     try:
         current_ids = frozenset(r["id"] for r in romm_index._fetch_switch_roms())
         last_seen = _catalog_last_seen.get(user_id)
         if last_seen is None:
             _catalog_last_seen[user_id] = current_ids  # seed snapshot, no refresh
-            return
+            return True
         if current_ids != last_seen:
             added = len(current_ids - last_seen)
             removed = len(last_seen - current_ids)
@@ -56,8 +71,18 @@ def _reconcile_romm_catalog_backstop(conn, user_id: str) -> None:
             romm_index.request_index_refresh()
         else:
             _catalog_last_seen[user_id] = current_ids
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            log.warning("romm catalog backstop auth error HTTP %d user=%s", exc.code, user_id)
+            romm_meta.record_auth_failure(
+                conn, user_id, f"HTTP {exc.code} — check RomM API key", expected_gen=auth_gen
+            )
+            conn.commit()
+            return False
+        log.debug("romm catalog backstop failed user=%s: %s", user_id, exc)
     except Exception as exc:
         log.debug("romm catalog backstop failed user=%s: %s", user_id, exc)
+    return True
 
 
 def run_once(conn) -> None:
@@ -69,8 +94,12 @@ def run_once(conn) -> None:
 def _run_once_for_user(conn, user_id: str) -> None:
     if not romm_vsc._load_user_creds(conn, user_id):
         return
+    if romm_meta.is_auth_backed_off(user_id):
+        return
+    auth_gen = romm_meta.get_auth_generation(user_id)
     device_id = romm_vsc.get_user_romm_device_id(conn, user_id)
-    _reconcile_romm_catalog_backstop(conn, user_id)
+    if not _reconcile_romm_catalog_backstop(conn, user_id, auth_gen=auth_gen):
+        return
 
     # Keep device_installed_games in sync with romm_title_map each cycle.
     # No open transaction here — sync_romm_catalog_to_device uses BEGIN IMMEDIATE safely.
@@ -163,10 +192,14 @@ def _run_once_for_user(conn, user_id: str) -> None:
         result, err_str = romm_meta.upload_save(rom_id, snapshot_path, romm_uuid, filename=filename)
         if result is None:
             size_mb = snapshot_path.stat().st_size / 1024 / 1024
+            auth_err = _is_auth_error(err_str)
             log.warning(
-                "romm_worker: upload failed txn=%s size=%.1fMB — will retry next cycle: %s",
+                "romm_worker: upload failed txn=%s size=%.1fMB — %s: %s",
                 txn_id[:8],
                 size_mb,
+                "auth error, backing off until credentials are updated"
+                if auth_err
+                else "will retry next cycle",
                 err_str,
             )
             db.log_event(
@@ -178,9 +211,16 @@ def _run_once_for_user(conn, user_id: str) -> None:
                 device_id=device_id,
                 owner_user_id=user_id,
             )
+            if auth_err:
+                romm_meta.record_auth_failure(
+                    conn, user_id, (err_str or "HTTP 401")[:200], expected_gen=auth_gen
+                )
+                conn.commit()
+                return
             conn.commit()
             continue
 
+        romm_meta.record_auth_success(conn, user_id, expected_gen=auth_gen)
         romm_contacted = True
         romm_save_id = result["id"]
         romm_vsc.stamp_device_head(
