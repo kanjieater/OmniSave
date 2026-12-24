@@ -2,7 +2,10 @@
 RomM Virtual Sync Client tests — push, pull, push_head, ingest_direct, DB helpers.
 """
 
+import io
+import struct
 import uuid
+import zipfile
 
 import pytest
 
@@ -11,9 +14,28 @@ import processing
 import romm_meta
 import romm_vsc
 
+
+def _make_switch_zip(
+    entries: dict[str, bytes] | None = None,
+    *,
+    compression: int = zipfile.ZIP_STORED,
+    comment: bytes | None = None,
+    include_dir: str | None = None,
+) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=compression) as zf:
+        if include_dir:
+            zf.writestr(include_dir, b"")
+        for name, data in (entries or {"save.dat": b"X" * 200}).items():
+            zf.writestr(name, data)
+        if comment is not None:
+            zf.comment = comment
+    return buf.getvalue()
+
+
 TITLE = "0100F2C0115B6000"
 ROM_ID = 42
-SAVE_BYTES = b"PK\x03\x04" + b"X" * 200  # fake save.zip payload
+SAVE_BYTES = _make_switch_zip(comment=struct.pack("<Q", 0x100000))
 USER = "10000000-0000-4000-8000-000000000001"
 
 
@@ -23,6 +45,8 @@ USER = "10000000-0000-4000-8000-000000000001"
 @pytest.fixture(autouse=True)
 def no_romm(monkeypatch):
     """Default: RomM not configured — all tests start clean."""
+    romm_meta.clear_auth_backoff()
+    romm_meta.clear_request_creds()
     monkeypatch.setattr(romm_meta, "ROMM_HOST", "")
     monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "")
     monkeypatch.setattr(romm_meta, "fetch_rom_metadata", lambda rom_id: None)
@@ -800,6 +824,280 @@ def test_pull_loop_runs_immediately_on_startup(tmp_dirs, monkeypatch):
     monkeypatch.setattr(romm_vsc, "pull", lambda s, a: pulled.set())
     romm_vsc.start_pull_loop(staging, archive, interval_sec=9999)
     assert pulled.wait(timeout=2), "pull() must be called immediately at loop startup"
+
+
+def test_pull_aborts_immediately_on_401_auth_error(conn, tmp_path, tmp_dirs, monkeypatch):
+    """On HTTP 401 while listing saves, _pull_for_user aborts the loop instead of hammering all ROMs."""
+    import urllib.error
+    import urllib.request
+
+    staging, archive = tmp_dirs
+    _setup_romm(monkeypatch, tmp_path, conn)
+    db.upsert_romm_title_map(conn, USER, TITLE, ROM_ID)
+    db.upsert_romm_title_map(conn, USER, "01007EF00011E000", ROM_ID + 1)
+    db.upsert_romm_title_map(conn, USER, "0100000000010000", ROM_ID + 2)
+    conn.commit()
+
+    calls = []
+
+    def _fail_401(req, timeout=None):
+        calls.append(req.full_url)
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fail_401)
+    romm_vsc._pull_for_user(staging, archive, USER)
+
+    assert len(calls) == 1, "must abort pull cycle after first 401, not query remaining ROMs"
+    assert db.get_user_config(conn, USER, "romm_connect_status") == "auth_failed"
+
+
+def test_pull_skips_missing_from_fs_saves(conn, tmp_path, tmp_dirs, monkeypatch):
+    """RomM 5.5 saves marked missing_from_fs=True must not be downloaded."""
+    staging, archive = tmp_dirs
+    _setup_romm(monkeypatch, tmp_path, conn)
+    db.upsert_romm_title_map(conn, USER, TITLE, ROM_ID)
+    db.mark_romm_pull_initialized(conn, USER, ROM_ID)
+    conn.execute("INSERT OR IGNORE INTO device_installed_games (device_id, title_id) VALUES (?, ?)", ("switch-real", TITLE))
+    conn.commit()
+
+    downloaded = []
+    monkeypatch.setattr(
+        romm_meta,
+        "list_all_saves_for_rom",
+        lambda rid: [{"id": 55, "file_extension": "zip", "file_name": "save.zip", "missing_from_fs": True}],
+    )
+    monkeypatch.setattr(romm_meta, "download_save_content", lambda sid: downloaded.append(sid) or SAVE_BYTES)
+
+    romm_vsc.pull(staging, archive)
+    assert not downloaded
+    assert not db.has_romm_sync(conn, USER, ROM_ID, 55, "inbound")
+
+
+def test_pull_baseline_skips_missing_from_fs_saves(conn, tmp_path, tmp_dirs, monkeypatch):
+    """During initial pull baseline, missing_from_fs=True saves are skipped."""
+    staging, archive = tmp_dirs
+    _setup_romm(monkeypatch, tmp_path, conn)
+    db.upsert_romm_title_map(conn, USER, TITLE, ROM_ID)
+    conn.commit()
+
+    monkeypatch.setattr(
+        romm_meta,
+        "list_all_saves_for_rom",
+        lambda rid: [
+            {"id": 60, "file_extension": "zip", "file_name": "ghost.zip", "missing_from_fs": True},
+            {"id": 61, "file_extension": "zip", "file_name": "real.zip", "missing_from_fs": False},
+        ],
+    )
+    romm_vsc.pull(staging, archive)
+    assert not db.has_romm_sync(conn, USER, ROM_ID, 60, "inbound")
+    assert db.has_romm_sync(conn, USER, ROM_ID, 61, "inbound")
+
+
+def test_normalize_zip_for_switch_repacks_deflate_and_dirs_and_rejects_bad():
+    """DEFLATE/directory-entry/missing-comment ZIPs are normalized to Switch ZIP_STORED;
+    corrupt, empty, encrypted, and path-traversal ZIPs are rejected."""
+    # Compliant ZIP returned byte-for-byte unchanged
+    assert romm_vsc._normalize_zip_for_switch(SAVE_BYTES) == SAVE_BYTES
+
+    # DEFLATE + directory entry + leading ./ + no EOCD comment → repacked to ZIP_STORED + 8B comment
+    deflated = _make_switch_zip(
+        {"./sub/save.dat": b"hello world" * 100},
+        compression=zipfile.ZIP_DEFLATED,
+        include_dir="sub/",
+        comment=b"",
+    )
+    out = romm_vsc._normalize_zip_for_switch(deflated)
+    assert out is not None and out != deflated
+    with zipfile.ZipFile(io.BytesIO(out), "r") as zf:
+        infos = zf.infolist()
+        assert len(infos) == 1
+        assert infos[0].filename == "sub/save.dat"
+        assert infos[0].compress_type == zipfile.ZIP_STORED
+        assert zf.read("sub/save.dat") == b"hello world" * 100
+        assert len(zf.comment) == 8
+        assert struct.unpack("<Q", zf.comment)[0] >= 4 * 1024 * 1024
+
+    # Corrupt non-ZIP rejected
+    assert romm_vsc._normalize_zip_for_switch(b"not a zip") is None
+
+    # Empty ZIP (directory only) rejected
+    empty_dir_zip = _make_switch_zip({}, include_dir="onlydir/")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("onlydir/", b"")
+    assert romm_vsc._normalize_zip_for_switch(buf.getvalue()) is None
+
+    # Path traversal rejected
+    trav_zip = _make_switch_zip({"../evil.sav": b"x"})
+    assert romm_vsc._normalize_zip_for_switch(trav_zip) is None
+    backslash_zip = _make_switch_zip({"a\\b.sav": b"x"})
+    assert romm_vsc._normalize_zip_for_switch(backslash_zip) is None
+
+    # Encrypted flag rejected
+    enc_raw = bytearray(SAVE_BYTES)
+    enc_raw[6] |= 0x01  # LFH encrypted bit
+    # Also set bit in CDH
+    cd_idx = enc_raw.find(b"PK\x01\x02")
+    enc_raw[cd_idx + 8] |= 0x01
+    assert romm_vsc._normalize_zip_for_switch(bytes(enc_raw)) is None
+
+
+def test_pull_skips_invalid_zip_and_aborts_on_download_401_and_respects_backoff(
+    conn, tmp_path, tmp_dirs, monkeypatch
+):
+    """_pull_for_user skips invalid ZIPs, aborts + backs off on download 401, and respects backoff."""
+    import urllib.error
+    import urllib.request
+
+    staging, archive = tmp_dirs
+    _setup_romm(monkeypatch, tmp_path, conn)
+    db.upsert_romm_title_map(conn, USER, TITLE, ROM_ID)
+    db.mark_romm_pull_initialized(conn, USER, ROM_ID)
+    conn.execute("INSERT OR IGNORE INTO device_installed_games (device_id, title_id) VALUES (?, ?)", ("switch-real", TITLE))
+    conn.commit()
+
+    # 1. Invalid ZIP content is skipped cleanly without ingest
+    orig_download = romm_meta.download_save_content
+    monkeypatch.setattr(
+        romm_meta,
+        "list_all_saves_for_rom",
+        lambda rid: [{"id": 70, "file_extension": "zip", "file_name": "bad.zip"}],
+    )
+    monkeypatch.setattr(romm_meta, "download_save_content", lambda sid: b"corrupt-bytes")
+    romm_vsc._pull_for_user(staging, archive, USER)
+    assert not db.has_romm_sync(conn, USER, ROM_ID, 70, "inbound")
+
+    # 2. HTTP 401 on download_save_content aborts pull and arms shared auth backoff
+    def _dl_401(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(romm_meta, "download_save_content", orig_download)
+    monkeypatch.setattr(urllib.request, "urlopen", _dl_401)
+    romm_vsc._pull_for_user(staging, archive, USER)
+    assert db.get_user_config(conn, USER, "romm_connect_status") == "auth_failed"
+    assert romm_meta.is_auth_backed_off(USER)
+
+    # 3. Subsequent pull cycle while backed off does not even call list_all_saves_for_rom
+    called = []
+    monkeypatch.setattr(romm_meta, "list_all_saves_for_rom", lambda rid: called.append(rid) or [])
+    romm_vsc._pull_for_user(staging, archive, USER)
+    assert not called
+
+
+def test_pull_has_real_device_ignores_custom_romm_source_and_deleted_and_other_user_switches(
+    conn, tmp_path, tmp_dirs, monkeypatch
+):
+    """has_real_device must ignore custom romm_source_id, soft-deleted Switches, and other users' Switches."""
+    staging, archive = tmp_dirs
+    _setup_romm(monkeypatch, tmp_path, conn)
+    db.set_user_config(conn, USER, "romm_source_id", "custom-romm-id")
+    db.upsert_virtual_device(conn, "custom-romm-id", "RomM", "romm-vsc", client_type="romm", owner_user_id=USER)
+    db.upsert_romm_title_map(conn, USER, TITLE, ROM_ID)
+    db.mark_romm_pull_initialized(conn, USER, ROM_ID)
+
+    # Add custom romm device, a soft-deleted Switch, and another user's Switch
+    conn.execute(
+        "INSERT INTO devices (device_id, display_name, owner_user_id, deleted_at, created_at, last_seen)"
+        " VALUES ('sw-del', 'Del', ?, datetime('now'), datetime('now'), datetime('now'))",
+        (USER,),
+    )
+    conn.execute(
+        "INSERT INTO devices (device_id, display_name, owner_user_id, created_at, last_seen)"
+        " VALUES ('sw-other', 'Other', 'other-user-id', datetime('now'), datetime('now'))",
+    )
+    for dev in ("custom-romm-id", "sw-del", "sw-other"):
+        conn.execute(
+            "INSERT OR IGNORE INTO device_installed_games (device_id, title_id) VALUES (?, ?)",
+            (dev, TITLE),
+        )
+    conn.commit()
+
+    downloaded = []
+    monkeypatch.setattr(
+        romm_meta,
+        "list_all_saves_for_rom",
+        lambda rid: [{"id": 88, "file_extension": "zip", "file_name": "save.zip"}],
+    )
+    monkeypatch.setattr(romm_meta, "download_save_content", lambda sid: downloaded.append(sid) or SAVE_BYTES)
+
+    romm_vsc._pull_for_user(staging, archive, USER)
+    assert not downloaded
+
+
+def test_normalize_zip_corrupt_deflate_unsorted_ascii_comment_duplicates_and_layout():
+    """Verify corrupt DEFLATE (zlib.error) returns None, unsorted/trailing/ASCII-8B-comment ZIPs
+    repack sorted with sane Horizon save_data_size, and duplicate normalized names are rejected."""
+    # 1. Corrupt DEFLATE stream raises zlib.error internally -> must return None (not crash pull)
+    defl = bytearray(_make_switch_zip({"a.sav": b"hello world" * 100}, compression=zipfile.ZIP_DEFLATED))
+    # Corrupt compressed payload bytes right after LFH (30 + 5 = 35)
+    defl[35] ^= 0xFF
+    defl[36] ^= 0xFF
+    assert romm_vsc._normalize_zip_for_switch(bytes(defl)) is None
+
+    # 2. 8-byte ASCII comment ("JKSVsave") is NOT a valid Horizon save_data_size -> repacked with sane size
+    ascii_cmt = _make_switch_zip({"b.sav": b"22", "a.sav": b"11"}, comment=b"JKSVsave")
+    repacked = romm_vsc._normalize_zip_for_switch(ascii_cmt)
+    assert repacked is not None and repacked != ascii_cmt
+    with zipfile.ZipFile(io.BytesIO(repacked), "r") as zf:
+        # Sorted in UTF-8 order (matches Switch pack_save / zip_fingerprint)
+        assert [i.filename for i in zf.infolist()] == ["a.sav", "b.sav"]
+        sz = struct.unpack("<Q", zf.comment)[0]
+        assert sz == 4 * 1024 * 1024
+
+    # 3. Trailing garbage after EOCD forces repack into clean Switch layout
+    trailing = SAVE_BYTES + b"TRAILING"
+    repacked_t = romm_vsc._normalize_zip_for_switch(trailing)
+    assert repacked_t is not None and repacked_t != trailing
+    assert repacked_t[-30:-26] == b"PK\x05\x06"
+
+    # 4. Duplicate normalized paths ("a.sav" and "./a.sav") rejected
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("a.sav", b"1")
+        zf.writestr("./a.sav", b"2")
+    assert romm_vsc._normalize_zip_for_switch(buf.getvalue()) is None
+
+    # 5. Overlong path rejected
+    assert romm_vsc._is_safe_archive_path("a" * 800) is False
+
+
+def test_pull_network_error_does_not_clear_auth_failed_or_mark_pull_initialized(
+    conn, tmp_path, tmp_dirs, monkeypatch
+):
+    """Network/timeout errors on list_all_saves_for_rom must NOT reset auth_failed -> ok
+    and must NOT mark pull_initialized=1."""
+    import urllib.request
+
+    staging, archive = tmp_dirs
+    _setup_romm(monkeypatch, tmp_path, conn)
+    db.set_user_config(conn, USER, "romm_connect_status", "auth_failed")
+    db.set_user_config(conn, USER, "romm_connect_detail", "HTTP 401")
+    db.upsert_romm_title_map(conn, USER, TITLE, ROM_ID)
+    conn.commit()
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=None: (_ for _ in ()).throw(OSError("connection timed out")),
+    )
+    romm_vsc._pull_for_user(staging, archive, USER)
+
+    assert db.get_user_config(conn, USER, "romm_connect_status") == "auth_failed"
+    row = conn.execute(
+        "SELECT pull_initialized FROM romm_title_map WHERE user_id=? AND rom_id=?", (USER, ROM_ID)
+    ).fetchone()
+    assert row["pull_initialized"] == 0
+
+
+def test_load_user_creds_false_when_romm_device_soft_deleted(conn, tmp_path, monkeypatch):
+    """Defense-in-depth: even if romm_enabled='1', a soft-deleted RomM device stops worker/pull."""
+    _setup_romm(monkeypatch, tmp_path, conn)
+    romm_dev = romm_vsc.get_user_romm_device_id(conn, USER)
+    db.upsert_virtual_device(conn, romm_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=USER)
+    db.soft_delete_device(conn, romm_dev)
+    conn.commit()
+    assert romm_vsc._load_user_creds(conn, USER) is False
+    assert db.get_romm_users(conn) == []
 
 
 # ── pull_initialized — first-encounter baseline ───────────────────────────────

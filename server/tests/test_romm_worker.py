@@ -22,6 +22,7 @@ USER = "admin"
 
 @pytest.fixture(autouse=True)
 def no_romm(monkeypatch):
+    romm_worker.clear_auth_backoff()
     monkeypatch.setattr(romm_meta, "ROMM_HOST", "")
     monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "")
     monkeypatch.setattr(romm_meta, "fetch_rom_metadata", lambda rom_id: None)
@@ -851,3 +852,103 @@ def test_catalog_backstop_no_refresh_when_unchanged(conn, tmp_path, monkeypatch)
 
     assert not refresh_calls, "catalog unchanged — must not request refresh"
     assert romm_worker._catalog_last_seen[USER] == frozenset({1, 2})
+
+
+def test_worker_backs_off_on_401_until_cleared(conn, tmp_path, tmp_dirs, monkeypatch):
+    """HTTP 401 on upload_save marks auth_failed and pauses retries until clear_auth_backoff."""
+    _setup_romm(monkeypatch, tmp_path, conn)
+    _setup_db_for_worker(conn, tmp_path)
+    _ingest_and_get_romm_outbound(conn, tmp_dirs)
+
+    calls = []
+    monkeypatch.setattr(
+        romm_meta,
+        "upload_save",
+        lambda *a, **kw: calls.append(1) or (None, 'HTTP 401: {"detail":"Not authenticated"}'),
+    )
+
+    romm_worker.run_once(conn)
+    assert len(calls) == 1
+    assert db.get_user_config(conn, USER, "romm_connect_status") == "auth_failed"
+
+    # Second cycle within backoff window must NOT retry upload
+    romm_worker.run_once(conn)
+    assert len(calls) == 1
+
+    # Clearing backoff (as put_romm_settings does) allows retry
+    romm_worker.clear_auth_backoff(USER)
+    monkeypatch.setattr(romm_meta, "upload_save", lambda *a, **kw: calls.append(2) or ({"id": 99}, None))
+    romm_worker.run_once(conn)
+    assert len(calls) == 2
+
+
+def test_worker_skips_soft_deleted_romm_device(conn, tmp_path, tmp_dirs, monkeypatch):
+    """If the RomM device was soft-deleted, worker must not attempt uploads even if romm_enabled='1'."""
+    _setup_romm(monkeypatch, tmp_path, conn)
+    _setup_db_for_worker(conn, tmp_path)
+    _ingest_and_get_romm_outbound(conn, tmp_dirs)
+    db.soft_delete_device(conn, ROMM_DEVICE_ID)
+    conn.commit()
+
+    calls = []
+    monkeypatch.setattr(romm_meta, "upload_save", lambda *a, **kw: calls.append(1) or ({"id": 99}, None))
+    romm_worker.run_once(conn)
+    assert not calls
+    assert romm_worker._is_auth_error(None) is False
+    assert romm_worker._is_auth_error("") is False
+
+
+def test_worker_backstop_auth_error_arms_backoff_and_toctou_gen_and_recovery(
+    conn, tmp_path, tmp_dirs, monkeypatch
+):
+    """Backstop 401/403 arms backoff & aborts cycle; stale in-flight auth error is ignored
+    after credential update; successful upload clears stale auth_failed back to ok."""
+    import urllib.error
+
+    _setup_romm(monkeypatch, tmp_path, conn)
+    _setup_db_for_worker(conn, tmp_path)
+    romm_worker._catalog_check_ts.clear()
+    romm_worker._catalog_last_seen.clear()
+
+    # 1. Non-auth HTTP 500 in backstop does NOT arm backoff
+    monkeypatch.setattr(
+        romm_index,
+        "_fetch_switch_roms",
+        lambda: (_ for _ in ()).throw(
+            urllib.error.HTTPError("http://romm.local/api/roms", 500, "Server Error", {}, None)
+        ),
+    )
+    assert romm_worker._reconcile_romm_catalog_backstop(conn, USER) is True
+    assert not romm_meta.is_auth_backed_off(USER)
+
+    # 2. HTTP 401 in backstop arms backoff and returns False so run_once aborts
+    romm_worker._catalog_check_ts.clear()
+    monkeypatch.setattr(
+        romm_index,
+        "_fetch_switch_roms",
+        lambda: (_ for _ in ()).throw(
+            urllib.error.HTTPError("http://romm.local/api/roms", 401, "Unauthorized", {}, None)
+        ),
+    )
+    romm_worker.run_once(conn)
+    assert romm_meta.is_auth_backed_off(USER)
+    assert db.get_user_config(conn, USER, "romm_connect_status") == "auth_failed"
+
+    # 3. TOCTOU race: stale failure with old generation is ignored after clear_auth_backoff
+    old_gen = romm_meta.get_auth_generation(USER)
+    romm_worker.clear_auth_backoff(USER)
+    db.set_user_config(conn, USER, "romm_connect_status", "ok")
+    assert romm_meta.record_auth_failure(conn, USER, "stale 401", expected_gen=old_gen) is False
+    assert not romm_meta.is_auth_backed_off(USER)
+    assert db.get_user_config(conn, USER, "romm_connect_status") == "ok"
+
+    # 4. Recovery: after backoff expires, a successful upload resets auth_failed -> ok
+    db.set_user_config(conn, USER, "romm_connect_status", "auth_failed")
+    db.set_user_config(conn, USER, "romm_connect_detail", "HTTP 401")
+    conn.commit()
+    _ingest_and_get_romm_outbound(conn, tmp_dirs)
+    romm_worker._catalog_check_ts[USER] = 9e18  # skip backstop
+    monkeypatch.setattr(romm_meta, "upload_save", lambda *a, **kw: ({"id": 123}, None))
+    romm_worker.run_once(conn)
+    assert db.get_user_config(conn, USER, "romm_connect_status") == "ok"
+    assert db.get_user_config(conn, USER, "romm_connect_detail") == ""

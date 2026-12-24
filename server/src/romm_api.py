@@ -116,8 +116,11 @@ def search_roms(request: Request, q: str = "", limit: int = 10):
     cred_err = _load_user_romm_creds(user_id)
     if cred_err:
         return cred_err
-    results = romm_meta.search_roms(q, limit=min(limit, 50))
-    return {"results": results}
+    try:
+        results = romm_meta.search_roms(q, limit=min(limit, 50))
+        return {"results": results}
+    finally:
+        romm_meta.clear_request_creds()
 
 
 # ── Title mapping list ────────────────────────────────────────────────────────
@@ -186,7 +189,15 @@ def put_mapping(title_id: str, body: MappingBody, request: Request):
     db.delete_romm_title_map_by_rom_id(_conn, user_id, body.rom_id)
     db.upsert_romm_title_map(_conn, user_id, tid, body.rom_id)
     _sync_romm_catalog(user_id)
-    romm_meta.fetch_and_cache(body.rom_id, _conn, user_id)
+    host = db.get_user_config(_conn, user_id, "romm_host") or romm_meta.ROMM_HOST
+    key = db.get_user_config(_conn, user_id, "romm_api_key") or romm_meta.ROMM_API_KEY
+    try:
+        romm_meta.clear_request_creds()
+        if host and key:
+            romm_meta.set_request_creds(host, key)
+        romm_meta.fetch_and_cache(body.rom_id, _conn, user_id)
+    finally:
+        romm_meta.clear_request_creds()
 
     cached = db.get_romm_game_cache(_conn, user_id, body.rom_id)
     name = cached["name"] if cached else None
@@ -220,9 +231,13 @@ def cache_warm(request: Request):
     user_id = ui_api._current_user_id(request)
     host = db.get_user_config(_conn, user_id, "romm_host") or romm_meta.ROMM_HOST
     key = db.get_user_config(_conn, user_id, "romm_api_key") or romm_meta.ROMM_API_KEY
-    if host and key:
-        romm_meta.set_request_creds(host, key)
-    romm_meta.warm_cache(_conn, user_id)
+    try:
+        romm_meta.clear_request_creds()
+        if host and key:
+            romm_meta.set_request_creds(host, key)
+        romm_meta.warm_cache(_conn, user_id)
+    finally:
+        romm_meta.clear_request_creds()
     return JSONResponse({"ok": True}, status_code=202)
 
 

@@ -229,7 +229,49 @@ def run(conn, staging_dir: Path, archive_dir: Path) -> None:
     _fail_missing_archives(conn)
     _repair_null_ledgers(conn)
     _repair_romm_push_head_device_title_head(conn)
+    _reconcile_deleted_romm_devices(conn)
     _purge_orphan_staging_dirs(conn, staging_dir)
+
+
+def _reconcile_deleted_romm_devices(conn) -> None:
+    """Idempotent v1.5.1 upgrade repair: clean up state left by soft-deleted RomM devices.
+
+    Prior versions soft-deleted devices on DELETE /devices/{id} without clearing
+    romm_enabled, device_installed_games, or pending READY_FOR_RESTORE/FAILED outbounds.
+    """
+    rows = conn.execute(
+        "SELECT device_id, owner_user_id FROM devices"
+        " WHERE deleted_at IS NOT NULL"
+        " AND (client_type='romm' OR device_id LIKE 'romm:%')"
+    ).fetchall()
+    changed = False
+    for row in rows:
+        dev_id = row["device_id"]
+        owner = row["owner_user_id"]
+        cancelled = db.cancel_pending_outbounds(conn, dev_id)
+        del_cat = conn.execute(
+            "DELETE FROM device_installed_games WHERE device_id=?", (dev_id,)
+        ).rowcount
+        if cancelled or del_cat:
+            changed = True
+            log.info(
+                "startup: cleaned soft-deleted RomM device %s (cancelled_outbounds=%d catalog=%d)",
+                dev_id,
+                cancelled,
+                del_cat,
+            )
+        if owner:
+            active_source = db.get_user_config(conn, owner, "romm_source_id") or f"romm:{owner}"
+            if dev_id == active_source and db.get_user_config(conn, owner, "romm_enabled") != "0":
+                db.set_user_config(conn, owner, "romm_enabled", "0")
+                changed = True
+                log.info(
+                    "startup: disabled romm_enabled for user=%s (active device %s soft-deleted)",
+                    owner,
+                    dev_id,
+                )
+    if changed:
+        conn.commit()
 
 
 def _expire_stale_uploads(conn, staging_dir: Path) -> None:

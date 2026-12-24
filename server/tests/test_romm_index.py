@@ -348,6 +348,7 @@ def test_fetch_switch_roms_returns_all_platforms(monkeypatch):
 def test_fetch_switch_roms_paginates(monkeypatch):
     monkeypatch.setattr(romm_meta, "ROMM_HOST", "http://romm.local")
     monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "key")
+    monkeypatch.setattr(romm_meta, "get_switch_platform_ids", lambda raise_on_auth_error=False: None)
     pages = [
         {"total": 250, "items": [{"id": i, "platform_id": 21, "fs_name": f"g{i}.nsp"} for i in range(200)]},
         {"total": 250, "items": [{"id": i, "platform_id": 21, "fs_name": f"g{i}.nsp"} for i in range(200, 250)]},
@@ -581,3 +582,200 @@ def test_scan_status_clears_error_on_success(conn, tmp_path, monkeypatch):
 
     assert romm_index.scan_status()["last_error"] is None
     assert romm_index.scan_status()["last_scan_ts"] is not None
+
+
+def test_fetch_switch_roms_filters_by_discovered_platform_ids(monkeypatch):
+    """When get_switch_platform_ids returns IDs, _fetch_switch_roms passes platform_ids and with_provider_metadata=false."""
+    monkeypatch.setattr(romm_meta, "ROMM_HOST", "http://romm.local")
+    monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "key")
+    monkeypatch.setattr(romm_meta, "get_switch_platform_ids", lambda raise_on_auth_error=False: [21])
+
+    captured_urls: list[str] = []
+
+    def _fake_urlopen(req, timeout=None):
+        captured_urls.append(req.full_url)
+        return _make_resp({"total": 1, "items": [{"id": 10, "platform_id": 21, "fs_name": "G.nsp"}]})
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        result = romm_index._fetch_switch_roms()
+
+    assert [r["id"] for r in result] == [10]
+    assert "platform_ids=21" in captured_urls[0]
+    assert "with_provider_metadata=false" in captured_urls[0]
+
+
+def test_fetch_switch_roms_returns_empty_when_zero_switch_platforms_discovered(monkeypatch):
+    """When /api/platforms confirms zero Switch platforms ([]), return [] without scanning all ROMs."""
+    monkeypatch.setattr(romm_meta, "ROMM_HOST", "http://romm.local")
+    monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "key")
+    monkeypatch.setattr(romm_meta, "get_switch_platform_ids", lambda raise_on_auth_error=False: [])
+    called = []
+    with patch("urllib.request.urlopen", side_effect=lambda *a, **kw: called.append(1)):
+        assert romm_index._fetch_switch_roms() == []
+    assert not called
+
+
+def test_build_does_not_overwrite_existing_title_mapping_on_duplicate_roms(conn, tmp_path, monkeypatch):
+    """Two ROMs carrying the same [TITLEID] (e.g. Switch vs Switch 2 Edition) must not ping-pong."""
+    _setup(monkeypatch, tmp_path, conn)
+    monkeypatch.setattr(romm_vsc, "push_head_async", lambda tid: None)
+    # First ROM is already mapped to TITLE_A
+    db.upsert_romm_title_map(conn, USER, TITLE_A, ROM_ID)
+    conn.commit()
+
+    duplicate_rom_id = ROM_ID + 100
+    monkeypatch.setattr(
+        romm_index,
+        "_fetch_switch_roms",
+        lambda: [
+            {
+                "id": ROM_ID,
+                "platform_id": 21,
+                "fs_name": f"Metroid [{TITLE_A}][v0].nsp",
+                "name": "Metroid",
+            },
+            {
+                "id": duplicate_rom_id,
+                "platform_id": 21,
+                "fs_name": f"Metroid Switch 2 [{TITLE_A}][v0].nsp",
+                "name": "Metroid Switch 2",
+            },
+        ],
+    )
+
+    romm_index.build_title_id_index()
+    assert db.get_romm_rom_id(conn, USER, TITLE_A) == ROM_ID
+
+
+def test_build_replaces_stale_rom_and_skips_phase1_duplicate_title(conn, tmp_path, monkeypatch):
+    """Stale ROM removal frees title_id for a replacement ROM; Phase 1 detail fetch skips duplicate title_id."""
+    _setup(monkeypatch, tmp_path, conn)
+    monkeypatch.setattr(romm_vsc, "push_head_async", lambda tid: None)
+    # Seed stale ROM mapping that will disappear from RomM
+    db.upsert_romm_title_map(conn, USER, TITLE_A, ROM_ID)
+    conn.commit()
+
+    new_rom_id = ROM_ID + 10
+    dup_detail_rom_id = ROM_ID + 20
+    monkeypatch.setattr(
+        romm_index,
+        "_fetch_switch_roms",
+        lambda: [
+            {
+                "id": new_rom_id,
+                "platform_id": 21,
+                "fs_name": f"Metroid [{TITLE_A}][v0].nsp",
+                "name": "Metroid",
+            },
+            {
+                "id": dup_detail_rom_id,
+                "platform_id": 21,
+                "fs_name": "MetroidNoBracket.nsp",
+                "name": "Metroid Alt",
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        romm_index,
+        "_fetch_detail_with_creds",
+        lambda rid, h, k: (
+            {"id": rid, "name": "Metroid Alt", "files": [{"file_name": f"alt [{TITLE_A}].nsp"}]},
+            1,
+        ),
+    )
+
+    monkeypatch.setattr(romm_index, "_rom_is_deleted", lambda rid: rid == ROM_ID)
+    romm_index.build_title_id_index()
+    assert db.get_romm_rom_id(conn, USER, TITLE_A) == new_rom_id
+
+
+def test_build_preserves_manual_mapping_not_404_and_handles_auth_error_and_mid_scan_disable(
+    conn, tmp_path, monkeypatch
+):
+    """Verify: (1) _rom_is_deleted preserves non-404 manual mappings, (2) 401 arms backoff
+    without re-queuing refresh, (3) mid-scan disable does not repopulate catalog."""
+    import urllib.error
+
+    _setup(monkeypatch, tmp_path, conn)
+    romm_meta.clear_auth_backoff()
+    monkeypatch.setattr(romm_vsc, "push_head_async", lambda tid: None)
+
+    # 1. Manual mapping on non-discovered platform (returns 200 on detail, not 404) is preserved
+    db.upsert_romm_title_map(conn, USER, TITLE_A, 999)
+    conn.commit()
+    with patch("urllib.request.urlopen", return_value=_make_resp({"id": 999})):
+        assert romm_index._rom_is_deleted(999) is False
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=urllib.error.HTTPError("http://romm.local/api/roms/999", 404, "Not Found", {}, None),
+    ):
+        assert romm_index._rom_is_deleted(999) is True
+    with patch("urllib.request.urlopen", side_effect=OSError("net")):
+        assert romm_index._rom_is_deleted(999) is False
+
+    monkeypatch.setattr(
+        romm_index,
+        "_fetch_switch_roms",
+        lambda: [{"id": 10, "platform_id": 21, "fs_name": "Other [01007EF00011E000].nsp"}],
+    )
+    monkeypatch.setattr(romm_index, "_rom_is_deleted", lambda rid: False)
+    romm_index.build_title_id_index()
+    assert db.get_romm_rom_id(conn, USER, TITLE_A) == 999
+
+    # 2. HTTP 401 during scan marks auth_failed, arms backoff, and skips next scan while backed off
+    romm_index._REFRESH_REQUESTED.clear()
+    monkeypatch.setattr(
+        romm_index,
+        "_fetch_switch_roms",
+        lambda: (_ for _ in ()).throw(
+            urllib.error.HTTPError("http://romm.local/api/roms", 401, "Unauthorized", {}, None)
+        ),
+    )
+    romm_index._build_for_user(conn, USER, "http://romm.local", "bad")
+    assert db.get_user_config(conn, USER, "romm_connect_status") == "auth_failed"
+    assert romm_meta.is_auth_backed_off(USER)
+    assert not romm_index._REFRESH_REQUESTED.is_set()
+
+    # While backed off, _build_for_user returns immediately without calling _fetch_switch_roms
+    called = []
+    monkeypatch.setattr(romm_index, "_fetch_switch_roms", lambda: called.append(1) or [])
+    romm_index._build_for_user(conn, USER, "http://romm.local", "bad")
+    assert not called
+
+    # 3. Mid-scan disable prevents build_title_id_index from repopulating device_installed_games
+    romm_meta.clear_auth_backoff(USER)
+    romm_dev = romm_vsc.get_user_romm_device_id(conn, USER)
+    conn.execute("DELETE FROM device_installed_games WHERE device_id=?", (romm_dev,))
+    conn.commit()
+
+    def _disable_mid_scan(c, uid, h, k):
+        db.set_user_config(c, uid, "romm_enabled", "0")
+        c.commit()
+
+    monkeypatch.setattr(romm_index, "_build_for_user", _disable_mid_scan)
+    romm_index.build_title_id_index()
+    cnt = conn.execute(
+        "SELECT COUNT(*) FROM device_installed_games WHERE device_id=?", (romm_dev,)
+    ).fetchone()[0]
+    assert cnt == 0
+
+    # 4. Mid-scan source_id rename writes catalog to the NEW active romm_device_id, not the old one
+    db.set_user_config(conn, USER, "romm_enabled", "1")
+    db.upsert_romm_title_map(conn, USER, TITLE_A, 999)
+    conn.commit()
+    new_dev = "romm:renamed-mid-scan"
+
+    def _rename_mid_scan(c, uid, h, k):
+        db.set_user_config(c, uid, "romm_source_id", new_dev)
+        db.upsert_virtual_device(c, new_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=uid)
+        c.commit()
+
+    monkeypatch.setattr(romm_index, "_build_for_user", _rename_mid_scan)
+    romm_index.build_title_id_index()
+    old_cnt = conn.execute(
+        "SELECT COUNT(*) FROM device_installed_games WHERE device_id=?", (romm_dev,)
+    ).fetchone()[0]
+    new_cnt = conn.execute(
+        "SELECT COUNT(*) FROM device_installed_games WHERE device_id=?", (new_dev,)
+    ).fetchone()[0]
+    assert old_cnt == 0 and new_cnt == 2

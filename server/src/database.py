@@ -1349,6 +1349,17 @@ def touch_device(conn, device_id: str, owner_user_id: str) -> None:
     )
 
 
+def cancel_pending_outbounds(conn, device_id: str) -> int:
+    """Supersede all READY_FOR_RESTORE and FAILED outbound transactions targeting device_id."""
+    cur = conn.execute(
+        "UPDATE sync_transactions SET state='SUPERSEDED', updated_at=?"
+        " WHERE target_device_id=? AND direction='outbound'"
+        " AND state IN ('READY_FOR_RESTORE', 'FAILED')",
+        (_now(), device_id),
+    )
+    return cur.rowcount
+
+
 def soft_delete_device(conn, device_id: str) -> None:
     conn.execute(
         "UPDATE devices SET deleted_at=? WHERE device_id=?",
@@ -1952,12 +1963,17 @@ def set_user_config(conn, user_id: str, key: str, value: str) -> None:
 
 
 def get_romm_users(conn) -> list[dict]:
-    """Users with RomM enabled. Returns [{user_id, username}]; username may be None for admin."""
+    """Users with RomM enabled and not soft-deleted. Returns [{user_id, username}]."""
     rows = conn.execute(
         "SELECT uc.user_id, a.username"
         " FROM user_config uc"
         " LEFT JOIN auth_users a ON a.id = uc.user_id"
+        " LEFT JOIN user_config src"
+        "   ON src.user_id = uc.user_id AND src.key = 'romm_source_id'"
+        " LEFT JOIN devices d"
+        "   ON d.device_id = COALESCE(NULLIF(src.value, ''), 'romm:' || uc.user_id)"
         " WHERE uc.key='romm_enabled' AND uc.value='1'"
+        "   AND (d.device_id IS NULL OR d.deleted_at IS NULL)"
     ).fetchall()
     return [{"user_id": r["user_id"], "username": r["username"] or r["user_id"]} for r in rows]
 
@@ -2800,9 +2816,12 @@ def replace_device_catalog(conn, device_id: str, title_ids: list[str]) -> None:
 
 
 def get_catalog_members(conn, title_id: str, exclude_device_id: str) -> list[str]:
-    """Return device_ids of all devices with title_id installed, excluding source device."""
+    """Return device_ids of all non-deleted devices with title_id installed, excluding source device."""
     rows = conn.execute(
-        "SELECT device_id FROM device_installed_games WHERE title_id=? AND device_id!=?",
+        "SELECT g.device_id FROM device_installed_games g"
+        " LEFT JOIN devices d ON d.device_id = g.device_id"
+        " WHERE g.title_id=? AND g.device_id!=?"
+        "   AND (d.device_id IS NULL OR d.deleted_at IS NULL)",
         (title_id.upper(), exclude_device_id),
     ).fetchall()
     return [r["device_id"] for r in rows]

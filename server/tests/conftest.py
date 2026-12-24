@@ -10,10 +10,23 @@ from fastapi.testclient import TestClient
 import activity_api
 import database as db
 import processing
+import romm_meta
 import sync_api
 import sync_deliver_api
 import ui_api
 from main import app
+
+
+@pytest.fixture(autouse=True)
+def reset_romm_state():
+    """Ensure in-memory RomM backoff/caches/thread-locals never leak across xdist tests."""
+    romm_meta.clear_auth_backoff()
+    romm_meta.clear_platform_cache()
+    romm_meta.clear_request_creds()
+    yield
+    romm_meta.clear_auth_backoff()
+    romm_meta.clear_platform_cache()
+    romm_meta.clear_request_creds()
 
 
 @pytest.fixture()

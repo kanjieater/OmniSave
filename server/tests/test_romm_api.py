@@ -594,3 +594,538 @@ def test_put_mapping_remaps_rom_id_atomically(client, conn, monkeypatch):
     mapped_titles = {m["title_id"] for m in mappings}
     assert TITLE_B.upper() in mapped_titles, "new title must be mapped"
     assert TITLE_A.upper() not in mapped_titles, "old title must be unmapped"
+
+
+# ── Host normalization & RomM 5.5.x scoped auth/platform discovery ───────────
+
+
+def test_normalize_host_strips_api_suffix_and_adds_scheme():
+    assert romm_meta.normalize_host("") == ""
+    assert romm_meta.normalize_host("  ") == ""
+    assert romm_meta.normalize_host("192.168.0.164:8077/api") == "http://192.168.0.164:8077"
+    assert romm_meta.normalize_host("http://192.168.0.164:8077/api/") == "http://192.168.0.164:8077"
+    assert romm_meta.normalize_host("https://romm.example.com/API/") == "https://romm.example.com"
+    assert romm_meta.normalize_host("https://example.com/romm/api") == "https://example.com/romm"
+    assert romm_meta.normalize_host("https://romm.example.com/") == "https://romm.example.com"
+
+
+def test_fetch_current_user_401_does_not_fall_through_to_404(monkeypatch):
+    """401 on /api/users/me must return auth_failed immediately, not be masked as 404."""
+    monkeypatch.setattr(romm_meta, "_effective_host", lambda: "http://romm.local")
+    monkeypatch.setattr(romm_meta, "_effective_key", lambda: "badkey")
+    monkeypatch.setattr(romm_meta, "_auth_headers", lambda: {})
+
+    called_urls: list[str] = []
+
+    def _urlopen(req, timeout=None):
+        called_urls.append(req.full_url)
+        if req.full_url.endswith("/api/users/me"):
+            raise _make_http_error(401)
+        raise _make_http_error(404)
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+    user, status, detail = romm_meta.fetch_current_user()
+    assert user is None
+    assert status == "auth_failed"
+    assert "401" in detail
+    assert len(called_urls) == 1
+
+
+def test_fetch_current_user_403_scoped_token_succeeds_when_roms_and_saves_allowed(monkeypatch):
+    """RomM 5.x token missing me.read (403 on /api/users/me) still connects if roms.read + assets.read work."""
+    monkeypatch.setattr(romm_meta, "_effective_host", lambda: "http://romm.local")
+    monkeypatch.setattr(romm_meta, "_effective_key", lambda: "scoped")
+    monkeypatch.setattr(romm_meta, "_auth_headers", lambda: {})
+
+    class _OkResp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    def _urlopen(req, timeout=None):
+        if "/api/users/me" in req.full_url:
+            raise _make_http_error(403)
+        if "/api/roms?limit=1" in req.full_url:
+            return _OkResp(b'{"items": []}')
+        if "/api/platforms" in req.full_url:
+            return _OkResp(b"[]")
+        if "/api/saves?rom_id=0" in req.full_url:
+            return _OkResp(b"[]")
+        raise _make_http_error(404)
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+    user, status, detail = romm_meta.fetch_current_user()
+    assert status == "ok"
+    assert detail == ""
+    assert user is not None and user["username"]
+
+
+def test_fetch_current_user_403_reports_missing_assets_scope(monkeypatch):
+    """403 on /api/users/me + 200 on /api/roms + 403 on /api/saves -> auth_failed naming assets.read."""
+    monkeypatch.setattr(romm_meta, "_effective_host", lambda: "http://romm.local")
+    monkeypatch.setattr(romm_meta, "_effective_key", lambda: "scoped")
+    monkeypatch.setattr(romm_meta, "_auth_headers", lambda: {})
+
+    class _OkResp:
+        def read(self):
+            return b'{"items": []}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    def _urlopen(req, timeout=None):
+        if "/api/users/me" in req.full_url:
+            raise _make_http_error(403)
+        if "/api/roms?limit=1" in req.full_url:
+            return _OkResp()
+        if "/api/platforms" in req.full_url:
+            return _OkResp()
+        if "/api/saves?rom_id=0" in req.full_url:
+            raise _make_http_error(403)
+        raise _make_http_error(404)
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+
+    user, status, detail = romm_meta.fetch_current_user()
+    assert user is None
+    assert status == "auth_failed"
+    assert "assets.read" in detail
+
+
+def test_get_switch_platform_ids_discovers_and_caches(monkeypatch):
+    import json as _json
+    import urllib.request
+
+    romm_meta.clear_platform_cache()
+    monkeypatch.setattr(romm_meta, "ROMM_HOST", "http://romm-plat.local")
+    monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "key")
+
+    calls = []
+
+    class _Resp:
+        def read(self):
+            return _json.dumps([
+                {"id": 5, "slug": "gba", "name": "Game Boy Advance"},
+                {"id": 42, "slug": "switch", "fs_slug": "Switch", "name": "Nintendo Switch"},
+                {"id": 99, "slug": "switch-2", "fs_slug": "Switch2", "name": "Nintendo Switch 2"},
+            ]).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: calls.append(req.full_url) or _Resp())
+
+    assert romm_meta.get_switch_platform_ids() == [42]
+    assert romm_meta.get_switch_platform_ids() == [42]  # cached
+    assert len(calls) == 1
+    romm_meta.clear_platform_cache("http://romm-plat.local")
+
+
+def test_search_roms_uses_platform_ids_and_discovered_id(monkeypatch):
+    import json as _json
+    import urllib.request
+
+    romm_meta.clear_platform_cache()
+    monkeypatch.setattr(romm_meta, "ROMM_HOST", "http://romm-search.local")
+    monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "key")
+    monkeypatch.setattr(romm_meta, "get_switch_platform_ids", lambda: [42])
+
+    captured_urls: list[str] = []
+
+    class _Resp:
+        def read(self):
+            return _json.dumps({"items": [{"id": 7, "name": "Zelda", "url_cover": "/c.jpg"}]}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=None: captured_urls.append(req.full_url) or _Resp(),
+    )
+
+    results = romm_meta.search_roms("Zelda", limit=5)
+    assert len(results) == 1
+    assert "platform_ids=42" in captured_urls[0]
+    assert "platform_id=" not in captured_urls[0]
+    assert "with_provider_metadata=false" in captured_urls[0]
+
+
+def test_delete_romm_device_disables_romm_and_cancels_pending_outbounds(client, conn, token, tmp_path):
+    """Removing RomM as a client via DELETE /devices/{id} must disable RomM,
+    clear its catalog, and cancel pending outbounds so uploads stop immediately."""
+    admin_uid = get_uid(conn, "admin")
+    romm_dev = f"romm:{admin_uid}"
+    db.set_user_config(conn, admin_uid, "romm_host", "http://romm.local")
+    db.set_user_config(conn, admin_uid, "romm_api_key", "key")
+    db.set_user_config(conn, admin_uid, "romm_enabled", "1")
+    db.set_user_config(conn, admin_uid, "romm_source_id", romm_dev)
+    db.upsert_virtual_device(conn, romm_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=admin_uid)
+    db.upsert_romm_title_map(conn, admin_uid, TITLE_A, ROM_ID)
+    db.sync_romm_catalog_to_device(conn, admin_uid, romm_dev)
+    conn.execute(
+        "INSERT INTO sync_transactions"
+        " (transaction_id,title_id,source_device_id,direction,state,"
+        "  snapshot_sequence,target_device_id,owner_user_id,created_at,updated_at)"
+        " VALUES ('out-1',?,'switch-1','outbound','READY_FOR_RESTORE',1,?,?,datetime('now'),datetime('now'))",
+        (TITLE_A, romm_dev, admin_uid),
+    )
+    conn.commit()
+
+    resp = client.delete(f"/api/v1/ui/devices/{romm_dev}", headers=_auth(token))
+    assert resp.status_code == 204
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "0"
+    assert db.get_romm_users(conn) == []
+    assert db.get_pending_outbound(conn, romm_dev) == []
+    assert db.get_catalog_members(conn, TITLE_A, "switch-1") == []
+    state = conn.execute(
+        "SELECT state FROM sync_transactions WHERE transaction_id='out-1'"
+    ).fetchone()["state"]
+    assert state == "SUPERSEDED"
+
+
+def test_put_romm_settings_normalizes_host_and_reenables_after_delete(client, conn, token, monkeypatch):
+    """Updating credentials after RomM was deleted/disabled normalizes /api host and re-enables RomM."""
+    admin_uid = get_uid(conn, "admin")
+    romm_dev = f"romm:{admin_uid}"
+    db.set_user_config(conn, admin_uid, "romm_enabled", "0")
+    db.set_user_config(conn, admin_uid, "romm_source_id", romm_dev)
+    db.upsert_virtual_device(conn, romm_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=admin_uid)
+    db.soft_delete_device(conn, romm_dev)
+    conn.commit()
+
+    monkeypatch.setattr(romm_meta, "fetch_current_user", lambda: ({"id": 1, "username": "majima"}, "ok", ""))
+    import romm_index as _ri
+    monkeypatch.setattr(_ri, "maybe_run_index", lambda: None)
+
+    resp = client.put(
+        "/api/v1/ui/settings/romm",
+        json={"host": "192.168.0.164:8077/api", "api_key": "rmm_valid"},
+        headers=_auth(token),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["romm_connect_status"] == "ok"
+    assert db.get_user_config(conn, admin_uid, "romm_host") == "http://192.168.0.164:8077"
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "1"
+    dev = conn.execute("SELECT deleted_at FROM devices WHERE device_id=?", (romm_dev,)).fetchone()
+    assert dev["deleted_at"] is None
+
+
+def test_put_romm_settings_disable_cancels_pending_outbounds(client, conn, token):
+    """Disabling RomM via settings cancels pending outbounds and removes its catalog."""
+    admin_uid = get_uid(conn, "admin")
+    romm_dev = f"romm:{admin_uid}"
+    db.set_user_config(conn, admin_uid, "romm_enabled", "1")
+    db.set_user_config(conn, admin_uid, "romm_source_id", romm_dev)
+    db.upsert_virtual_device(conn, romm_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=admin_uid)
+    db.upsert_romm_title_map(conn, admin_uid, TITLE_A, ROM_ID)
+    db.sync_romm_catalog_to_device(conn, admin_uid, romm_dev)
+    conn.execute(
+        "INSERT INTO sync_transactions"
+        " (transaction_id,title_id,source_device_id,direction,state,"
+        "  snapshot_sequence,target_device_id,owner_user_id,created_at,updated_at)"
+        " VALUES ('out-dis',?,'switch-1','outbound','READY_FOR_RESTORE',1,?,?,datetime('now'),datetime('now'))",
+        (TITLE_A, romm_dev, admin_uid),
+    )
+    conn.commit()
+
+    resp = client.put("/api/v1/ui/settings/romm", json={"enabled": False}, headers=_auth(token))
+    assert resp.status_code == 200
+    assert db.get_pending_outbound(conn, romm_dev) == []
+    assert db.get_catalog_members(conn, TITLE_A, "switch-1") == []
+
+
+def test_put_romm_settings_source_id_change_retires_old_device_and_outbounds(client, conn, token):
+    """Changing source_id retires old RomM device, clears its catalog, and cancels its pending outbounds."""
+    admin_uid = get_uid(conn, "admin")
+    old_dev = f"romm:{admin_uid}"
+    new_dev = "romm:custom-source"
+    db.set_user_config(conn, admin_uid, "romm_enabled", "1")
+    db.set_user_config(conn, admin_uid, "romm_source_id", old_dev)
+    db.upsert_virtual_device(conn, old_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=admin_uid)
+    db.upsert_romm_title_map(conn, admin_uid, TITLE_A, ROM_ID)
+    db.sync_romm_catalog_to_device(conn, admin_uid, old_dev)
+    conn.execute(
+        "INSERT INTO sync_transactions"
+        " (transaction_id,title_id,source_device_id,direction,state,"
+        "  snapshot_sequence,target_device_id,owner_user_id,created_at,updated_at)"
+        " VALUES ('out-old',?,'switch-1','outbound','READY_FOR_RESTORE',1,?,?,datetime('now'),datetime('now'))",
+        (TITLE_A, old_dev, admin_uid),
+    )
+    conn.commit()
+
+    resp = client.put("/api/v1/ui/settings/romm", json={"source_id": new_dev}, headers=_auth(token))
+    assert resp.status_code == 200
+    assert db.get_pending_outbound(conn, old_dev) == []
+    old_row = conn.execute("SELECT deleted_at FROM devices WHERE device_id=?", (old_dev,)).fetchone()
+    assert old_row["deleted_at"] is not None
+
+
+def test_romm_meta_scope_probes_and_platform_discovery_edge_cases(monkeypatch):
+    """Cover _probe_required_scopes, get_switch_platform_ids edge cases, and auth-gen TOCTOU."""
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    romm_meta.clear_platform_cache()
+    romm_meta.clear_request_creds()
+    monkeypatch.setattr(romm_meta, "ROMM_HOST", "")
+    monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "")
+    assert romm_meta.get_switch_platform_ids() is None
+
+    monkeypatch.setattr(romm_meta, "ROMM_HOST", "http://romm-edge.local")
+    monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "key")
+
+    class _Resp:
+        def __init__(self, body: bytes):
+            self._b = body
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    # Malformed platform entry skipped, non-list returns None
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _Resp(_json.dumps(["bad", {"id": "nope"}, {"id": 7, "slug": "switch"}]).encode()),
+    )
+    assert romm_meta.get_switch_platform_ids() == [7]
+    romm_meta.clear_platform_cache("http://romm-edge.local")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _Resp(b'{"not":"list"}'))
+    assert romm_meta.get_switch_platform_ids() is None
+
+    # HTTP 401 re-raised only when raise_on_auth_error=True
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=None: (_ for _ in ()).throw(_make_http_error(401)),
+    )
+    assert romm_meta.get_switch_platform_ids(raise_on_auth_error=False) is None
+    with pytest.raises(urllib.error.HTTPError):
+        romm_meta.get_switch_platform_ids(raise_on_auth_error=True)
+
+    # Generic exception returns None
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert romm_meta.get_switch_platform_ids() is None
+
+    # _probe_required_scopes branches: 401, 500 bad_response, OSError network_error, generic Exception unknown
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (_ for _ in ()).throw(_make_http_error(401)))
+    assert romm_meta._probe_required_scopes()[0] == "auth_failed"
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (_ for _ in ()).throw(_make_http_error(500)))
+    assert romm_meta._probe_required_scopes() == ("bad_response", "HTTP 500")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (_ for _ in ()).throw(OSError("down")))
+    assert romm_meta._probe_required_scopes()[0] == "network_error"
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (_ for _ in ()).throw(ValueError("bad")))
+    assert romm_meta._probe_required_scopes()[0] == "unknown"
+
+    # 200 on /api/users/me + 403 on /api/platforms -> auth_failed naming platforms.read
+    def _me_ok_plat_403(req, timeout=None):
+        if "/api/users/me" in req.full_url:
+            return _Resp(b'{"id":1,"username":"alice"}')
+        if "/api/roms?limit=1" in req.full_url:
+            return _Resp(b'{"items":[]}')
+        if "/api/platforms" in req.full_url:
+            raise _make_http_error(403)
+        return _Resp(b"[]")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _me_ok_plat_403)
+    user, status, detail = romm_meta.fetch_current_user()
+    assert user is None and status == "auth_failed" and "platforms.read" in detail
+
+
+def test_startup_reconciles_deleted_romm_devices_and_settings_reflects_disabled(client, conn, token, tmp_path):
+    """Upgrading from v1.5.1 with a soft-deleted RomM device cleans outbounds/catalog and disables RomM."""
+    import startup
+
+    admin_uid = get_uid(conn, "admin")
+    romm_dev = f"romm:{admin_uid}"
+    db.set_user_config(conn, admin_uid, "romm_host", "http://romm.local")
+    db.set_user_config(conn, admin_uid, "romm_api_key", "key")
+    db.set_user_config(conn, admin_uid, "romm_enabled", "1")
+    db.set_user_config(conn, admin_uid, "romm_source_id", romm_dev)
+    db.upsert_virtual_device(conn, romm_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=admin_uid)
+    db.upsert_romm_title_map(conn, admin_uid, TITLE_A, ROM_ID)
+    db.sync_romm_catalog_to_device(conn, admin_uid, romm_dev)
+    conn.execute(
+        "INSERT INTO sync_transactions"
+        " (transaction_id,title_id,source_device_id,direction,state,"
+        "  snapshot_sequence,target_device_id,owner_user_id,created_at,updated_at)"
+        " VALUES ('out-v151',?,'switch-1','outbound','FAILED',1,?,?,datetime('now'),datetime('now'))",
+        (TITLE_A, romm_dev, admin_uid),
+    )
+    db.soft_delete_device(conn, romm_dev)
+    conn.commit()
+
+    # Even BEFORE startup runs, GET /settings/romm sees deleted_at and reports enabled=False
+    r_before = client.get("/api/v1/ui/settings/romm", headers=_auth(token))
+    assert r_before.status_code == 200
+    assert r_before.json()["enabled"] is False
+
+    startup._reconcile_deleted_romm_devices(conn)
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "0"
+    state = conn.execute("SELECT state FROM sync_transactions WHERE transaction_id='out-v151'").fetchone()["state"]
+    assert state == "SUPERSEDED"
+    cat = conn.execute("SELECT COUNT(*) FROM device_installed_games WHERE device_id=?", (romm_dev,)).fetchone()[0]
+    assert cat == 0
+
+
+def test_put_romm_settings_auth_failed_disables_and_toggle_on_reverifies(client, conn, token, monkeypatch):
+    """auth_failed on credential save disables RomM and cancels outbounds;
+    toggling enabled=True after runtime auth_failed re-verifies credentials."""
+    admin_uid = get_uid(conn, "admin")
+    romm_dev = f"romm:{admin_uid}"
+    db.set_user_config(conn, admin_uid, "romm_host", "http://romm.local")
+    db.set_user_config(conn, admin_uid, "romm_api_key", "old-key")
+    db.set_user_config(conn, admin_uid, "romm_enabled", "1")
+    db.set_user_config(conn, admin_uid, "romm_source_id", romm_dev)
+    db.upsert_virtual_device(conn, romm_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=admin_uid)
+    conn.execute(
+        "INSERT INTO sync_transactions"
+        " (transaction_id,title_id,source_device_id,direction,state,"
+        "  snapshot_sequence,target_device_id,owner_user_id,created_at,updated_at)"
+        " VALUES ('out-auth',?,'switch-1','outbound','READY_FOR_RESTORE',1,?,?,datetime('now'),datetime('now'))",
+        (TITLE_A, romm_dev, admin_uid),
+    )
+    conn.commit()
+
+    # 1. Updating to bad api_key -> auth_failed -> disables RomM & supersedes pending outbound
+    monkeypatch.setattr(romm_meta, "fetch_current_user", lambda: (None, "auth_failed", "HTTP 401"))
+    r = client.put("/api/v1/ui/settings/romm", json={"api_key": "bad-key"}, headers=_auth(token))
+    assert r.status_code == 200
+    assert r.json()["romm_connect_status"] == "auth_failed"
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "0"
+    assert db.get_pending_outbound(conn, romm_dev) == []
+
+    # 2. Toggling enabled=True while status is auth_failed re-verifies; still bad -> stays disabled
+    r2 = client.put("/api/v1/ui/settings/romm", json={"enabled": True}, headers=_auth(token))
+    assert r2.status_code == 200
+    assert r2.json()["romm_connect_status"] == "auth_failed"
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "0"
+
+    # 3. Once RomM key works again, toggling enabled=True re-verifies and succeeds
+    monkeypatch.setattr(romm_meta, "fetch_current_user", lambda: ({"id": 1, "username": "alice"}, "ok", ""))
+    import romm_index as _ri
+    monkeypatch.setattr(_ri, "maybe_run_index", lambda: None)
+    r3 = client.put("/api/v1/ui/settings/romm", json={"enabled": True}, headers=_auth(token))
+    assert r3.status_code == 200
+    assert r3.json()["romm_connect_status"] == "ok"
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "1"
+
+    # 4. Changing source_id while enabled syncs catalog onto new device immediately
+    db.upsert_romm_title_map(conn, admin_uid, TITLE_A, ROM_ID)
+    conn.commit()
+    r4 = client.put("/api/v1/ui/settings/romm", json={"source_id": "romm:renamed"}, headers=_auth(token))
+    assert r4.status_code == 200
+    cnt = conn.execute("SELECT COUNT(*) FROM device_installed_games WHERE device_id='romm:renamed'").fetchone()[0]
+    assert cnt == 1
+
+    # 5. Deleting a RETIRED RomM device must NOT disable the active RomM device
+    r5 = client.delete(f"/api/v1/ui/devices/{romm_dev}", headers=_auth(token))
+    assert r5.status_code == 204
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "1"
+
+
+def test_romm_api_clears_request_creds_after_put_mapping_and_cache_warm(client, conn, token, monkeypatch):
+    """Thread-local RomM creds must never leak across FastAPI requests."""
+    admin_uid = get_uid(conn, "admin")
+    db.set_user_config(conn, admin_uid, "romm_host", "http://user-a.local")
+    db.set_user_config(conn, admin_uid, "romm_api_key", "secret-a")
+    conn.commit()
+
+    monkeypatch.setattr(romm_meta, "fetch_and_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(romm_meta, "warm_cache", lambda *a, **kw: None)
+    monkeypatch.setattr(romm_vsc, "push_head_async", lambda *a: None)
+
+    r1 = client.put(f"/api/v1/romm/titles/{TITLE_A}/mapping", json={"rom_id": ROM_ID}, headers=_auth(token))
+    assert r1.status_code == 200
+    assert getattr(romm_meta._request_local, "api_key", None) is None
+
+    r2 = client.post("/api/v1/romm/cache/warm", headers=_auth(token))
+    assert r2.status_code == 202
+    assert getattr(romm_meta._request_local, "api_key", None) is None
+
+
+def test_search_roms_returns_empty_on_confirmed_zero_switch_platforms(monkeypatch):
+    """search_roms returns [] immediately when get_switch_platform_ids() == [] (no fallback to 21)."""
+    import urllib.request
+
+    monkeypatch.setattr(romm_meta, "ROMM_HOST", "http://romm-nosw.local")
+    monkeypatch.setattr(romm_meta, "ROMM_API_KEY", "key")
+    monkeypatch.setattr(romm_meta, "get_switch_platform_ids", lambda: [])
+    called = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: called.append(1))
+    assert romm_meta.search_roms("Zelda") == []
+    assert not called
+
+
+def test_put_romm_settings_enable_clears_backoff_and_verifies_before_spawning_index(
+    client, conn, token, monkeypatch
+):
+    """PUT /settings/romm {enabled: true} must clear auth backoff and verify credentials
+    BEFORE setting romm_enabled='1', un-deleting device, or calling maybe_run_index."""
+    import romm_index as _ri
+
+    admin_uid = get_uid(conn, "admin")
+    romm_dev = f"romm:{admin_uid}"
+    db.set_user_config(conn, admin_uid, "romm_host", "http://romm.local")
+    db.set_user_config(conn, admin_uid, "romm_api_key", "key")
+    db.set_user_config(conn, admin_uid, "romm_enabled", "0")
+    db.set_user_config(conn, admin_uid, "romm_source_id", romm_dev)
+    db.upsert_virtual_device(conn, romm_dev, "RomM", "romm-vsc", client_type="romm", owner_user_id=admin_uid)
+    db.soft_delete_device(conn, romm_dev)
+    romm_meta.record_auth_failure(conn, admin_uid, "HTTP 401")
+    conn.commit()
+
+    index_calls = []
+    monkeypatch.setattr(_ri, "maybe_run_index", lambda: index_calls.append(romm_meta.is_auth_backed_off(admin_uid)))
+
+    # 1. Network error on enable -> must NOT enable device or spawn index
+    monkeypatch.setattr(romm_meta, "fetch_current_user", lambda: (None, "network_error", "timeout"))
+    r1 = client.put("/api/v1/ui/settings/romm", json={"enabled": True}, headers=_auth(token))
+    assert r1.status_code == 200
+    assert r1.json()["romm_connect_status"] == "network_error"
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "0"
+    assert not index_calls
+
+    # 2. Valid creds on retry -> clears backoff FIRST, verifies, enables, then runs index
+    romm_meta.record_auth_failure(conn, admin_uid, "HTTP 401")
+    conn.commit()
+    monkeypatch.setattr(romm_meta, "fetch_current_user", lambda: ({"id": 1, "username": "alice"}, "ok", ""))
+    r2 = client.put("/api/v1/ui/settings/romm", json={"enabled": True}, headers=_auth(token))
+    assert r2.status_code == 200
+    assert r2.json()["romm_connect_status"] == "ok"
+    assert db.get_user_config(conn, admin_uid, "romm_enabled") == "1"
+    assert index_calls == [False]  # backoff was already cleared before maybe_run_index ran!

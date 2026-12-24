@@ -1608,18 +1608,32 @@ def delete_device(device_id: str, request: Request):
         return err
     user_id = _current_user_id(request)
     row = _conn.execute(
-        "SELECT owner_user_id FROM devices WHERE device_id=?", (device_id,)
+        "SELECT owner_user_id, client_type FROM devices WHERE device_id=?", (device_id,)
     ).fetchone()
     if not row:
         return JSONResponse({"error": "device not found"}, status_code=404)
     if row["owner_user_id"] != user_id and not _is_admin(request):
         return JSONResponse({"error": "only the device owner can remove it"}, status_code=403)
-    # Revoke token first so the device can't re-register itself via device-config
+    # Revoke token and mark deleted / disabled FIRST so concurrent workers stop immediately
+    # before we clean up device_installed_games and pending outbounds.
     db.revoke_device_token(_conn, device_id)
+    if row["client_type"] == "romm" or device_id.startswith("romm:"):
+        owner = row["owner_user_id"] or user_id
+        active_romm_dev = db.get_user_config(_conn, owner, "romm_source_id") or f"romm:{owner}"
+        if device_id == active_romm_dev:
+            db.set_user_config(_conn, owner, "romm_enabled", "0")
+            db.set_user_config(_conn, owner, "romm_connect_status", "")
+            db.set_user_config(_conn, owner, "romm_connect_detail", "")
+            import romm_worker as _romm_worker
+
+            _romm_worker.clear_auth_backoff(owner)
+    db.soft_delete_device(_conn, device_id)
     _conn.execute("DELETE FROM device_access WHERE device_id=?", (device_id,))
     _conn.execute("DELETE FROM device_pairing_codes WHERE device_id=?", (device_id,))
-    db.soft_delete_device(_conn, device_id)
-    log.info("device deleted: %s", device_id)
+    _conn.execute("DELETE FROM device_installed_games WHERE device_id=?", (device_id,))
+    cancelled = db.cancel_pending_outbounds(_conn, device_id)
+    _conn.commit()
+    log.info("device deleted: %s (cancelled_outbounds=%d)", device_id, cancelled)
     return Response(status_code=204)
 
 
@@ -2042,12 +2056,16 @@ def get_romm_settings(request: Request):
     host = db.get_user_config(_conn, user_id, "romm_host") or ""
     has_key = bool(db.get_user_config(_conn, user_id, "romm_api_key"))
     source_id = db.get_user_config(_conn, user_id, "romm_source_id") or f"romm:{user_id}"
+    dev_row = _conn.execute(
+        "SELECT deleted_at FROM devices WHERE device_id=?", (source_id,)
+    ).fetchone()
+    is_enabled = enabled_val == "1" and not (dev_row and dev_row["deleted_at"] is not None)
     romm_username = db.get_user_config(_conn, user_id, "romm_username") or None
     romm_connect_status = db.get_user_config(_conn, user_id, "romm_connect_status") or ""
     romm_connect_detail = db.get_user_config(_conn, user_id, "romm_connect_detail") or ""
     return JSONResponse(
         {
-            "enabled": enabled_val == "1",
+            "enabled": is_enabled,
             "host": host,
             "has_api_key": has_key,
             "source_id": source_id,
@@ -2064,6 +2082,8 @@ def put_romm_settings(body: RommSettingsBody, request: Request):
     if err:
         return err
     user_id = _current_user_id(request)
+    import romm_worker as _romm_worker
+
     # Read current device_id BEFORE any writes so we can retire it if it changes
     old_device_id = db.get_user_config(_conn, user_id, "romm_source_id")
     romm_device_id = old_device_id or f"romm:{user_id}"
@@ -2072,34 +2092,19 @@ def put_romm_settings(body: RommSettingsBody, request: Request):
     if body.source_id is not None and body.source_id.strip():
         romm_device_id = body.source_id.strip()
         db.set_user_config(_conn, user_id, "romm_source_id", romm_device_id)
-    if body.enabled is not None:
-        db.set_user_config(_conn, user_id, "romm_enabled", "1" if body.enabled else "0")
-        db.upsert_virtual_device(
-            _conn, romm_device_id, "RomM", "romm-vsc", client_type="romm", owner_user_id=user_id
-        )
-        if body.enabled:
-            _conn.execute(
-                "UPDATE devices SET deleted_at=NULL WHERE device_id=? AND client_type='romm'",
-                (romm_device_id,),
-            )
-            db.sync_romm_catalog_to_device(_conn, user_id, romm_device_id)
-            # Only trigger index here when this is a pure toggle-on (no credentials
-            # being updated). If host/api_key are also in the request, the credential
-            # verification path (below) handles the index trigger after auth succeeds.
-            if body.host is None and body.api_key is None:
-                import romm_index as _romm_index
 
-                _romm_index.request_index_refresh()
-                _romm_index.maybe_run_index()
-        else:
-            _conn.execute(
-                "UPDATE devices SET deleted_at=? WHERE device_id=? AND client_type='romm'",
-                (db._now(), romm_device_id),
-            )
     if body.host is not None:
-        db.set_user_config(_conn, user_id, "romm_host", body.host.rstrip("/"))
+        old_host = db.get_user_config(_conn, user_id, "romm_host") or ""
+        new_host = romm_meta.normalize_host(body.host)
+        db.set_user_config(_conn, user_id, "romm_host", new_host)
+        romm_meta.clear_platform_cache(old_host)
+        romm_meta.clear_platform_cache(new_host)
     if body.api_key is not None:
         db.set_user_config(_conn, user_id, "romm_api_key", body.api_key)
+        cur_host = db.get_user_config(_conn, user_id, "romm_host") or ""
+        if cur_host:
+            romm_meta.clear_platform_cache(cur_host)
+
     db.upsert_virtual_device(
         _conn, romm_device_id, "RomM", "romm-vsc", client_type="romm", owner_user_id=user_id
     )
@@ -2110,13 +2115,55 @@ def put_romm_settings(body: RommSettingsBody, request: Request):
             " WHERE device_id=? AND owner_user_id=? AND client_type='romm'",
             (db._now(), old_device_id, user_id),
         )
+        _conn.execute("DELETE FROM device_installed_games WHERE device_id=?", (old_device_id,))
+        db.cancel_pending_outbounds(_conn, old_device_id)
+
+    def _deactivate_romm(clear_status: bool = False) -> None:
+        db.set_user_config(_conn, user_id, "romm_enabled", "0")
+        _conn.execute(
+            "UPDATE devices SET deleted_at=? WHERE device_id=? AND client_type='romm'",
+            (db._now(), romm_device_id),
+        )
+        _conn.execute("DELETE FROM device_installed_games WHERE device_id=?", (romm_device_id,))
+        db.cancel_pending_outbounds(_conn, romm_device_id)
+        if clear_status:
+            db.set_user_config(_conn, user_id, "romm_connect_status", "")
+            db.set_user_config(_conn, user_id, "romm_connect_detail", "")
+        _romm_worker.clear_auth_backoff(user_id)
+
+    def _activate_romm(trigger_index: bool = True) -> None:
+        db.set_user_config(_conn, user_id, "romm_enabled", "1")
+        _conn.execute(
+            "UPDATE devices SET deleted_at=NULL WHERE device_id=? AND client_type='romm'",
+            (romm_device_id,),
+        )
+        db.sync_romm_catalog_to_device(_conn, user_id, romm_device_id)
+        if trigger_index:
+            import romm_index as _romm_index
+
+            _romm_index.request_index_refresh()
+            _romm_index.maybe_run_index()
+
     has_host = bool(db.get_user_config(_conn, user_id, "romm_host"))
     has_key = bool(db.get_user_config(_conn, user_id, "romm_api_key"))
     fresh_username: str | None = None
     fresh_status = ""
     fresh_detail = ""
+
+    if body.enabled is False:
+        _deactivate_romm(clear_status=True)
+        return JSONResponse(
+            {
+                "ok": True,
+                "romm_username": fresh_username,
+                "romm_connect_status": fresh_status,
+                "romm_connect_detail": fresh_detail,
+            }
+        )
+
     if body.host is not None or body.api_key is not None:
-        # Credentials changed — verify before exposing the device.
+        _romm_worker.clear_auth_backoff(user_id)
+        # Credentials changed — verify BEFORE exposing the device or spawning romm_index.
         host = db.get_user_config(_conn, user_id, "romm_host") or ""
         key = db.get_user_config(_conn, user_id, "romm_api_key") or ""
         if host and key:
@@ -2124,34 +2171,38 @@ def put_romm_settings(body: RommSettingsBody, request: Request):
         fresh_username = db.get_user_config(_conn, user_id, "romm_username") or None
         fresh_status = db.get_user_config(_conn, user_id, "romm_connect_status") or ""
         fresh_detail = db.get_user_config(_conn, user_id, "romm_connect_detail") or ""
-        if has_host and has_key and db.get_user_config(_conn, user_id, "romm_enabled") != "0":
+        if has_host and has_key:
             if fresh_username:
-                # Auto-enable when credentials verify — removes need for a separate toggle.
-                db.set_user_config(_conn, user_id, "romm_enabled", "1")
-                _conn.execute(
-                    "UPDATE devices SET deleted_at=NULL WHERE device_id=? AND client_type='romm'",
-                    (romm_device_id,),
-                )
-                db.sync_romm_catalog_to_device(_conn, user_id, romm_device_id)
-                import romm_index as _romm_index
-
-                _romm_index.request_index_refresh()
-                _romm_index.maybe_run_index()
+                _activate_romm(trigger_index=True)
             elif fresh_status == "auth_failed":
-                # Confirmed bad credentials (401/403) — keep device hidden.
+                # Confirmed bad credentials (401/403) — disable & hide device, cancel outbounds.
                 # network_error / bad_response / unknown leave device state unchanged.
-                _conn.execute(
-                    "UPDATE devices SET deleted_at=? WHERE device_id=? AND client_type='romm'",
-                    (db._now(), romm_device_id),
-                )
+                _deactivate_romm(clear_status=False)
+    elif body.enabled is True:
+        if has_host and has_key:
+            _romm_worker.clear_auth_backoff(user_id)
+            prior_status = db.get_user_config(_conn, user_id, "romm_connect_status") or ""
+            existing = db.get_user_config(_conn, user_id, "romm_username") or None
+            if prior_status != "ok" or not existing:
+                # Re-verify stored credentials BEFORE enabling device or triggering index.
+                host = db.get_user_config(_conn, user_id, "romm_host") or ""
+                key = db.get_user_config(_conn, user_id, "romm_api_key") or ""
+                romm_meta.refresh_username_cache(_conn, user_id, host, key)
+                fresh_username = db.get_user_config(_conn, user_id, "romm_username") or None
+                fresh_status = db.get_user_config(_conn, user_id, "romm_connect_status") or ""
+                fresh_detail = db.get_user_config(_conn, user_id, "romm_connect_detail") or ""
+                if fresh_username and fresh_status == "ok":
+                    _activate_romm(trigger_index=True)
+                elif fresh_status == "auth_failed":
+                    _deactivate_romm(clear_status=False)
+            else:
+                _activate_romm(trigger_index=True)
     elif has_host and has_key and db.get_user_config(_conn, user_id, "romm_enabled") != "0":
-        # Credentials unchanged (only enabled/source_id changed) — restore if previously verified.
+        _romm_worker.clear_auth_backoff(user_id)
         existing = db.get_user_config(_conn, user_id, "romm_username") or None
         if existing:
-            _conn.execute(
-                "UPDATE devices SET deleted_at=NULL WHERE device_id=? AND client_type='romm'",
-                (romm_device_id,),
-            )
+            _activate_romm(trigger_index=False)
+
     return JSONResponse(
         {
             "ok": True,
