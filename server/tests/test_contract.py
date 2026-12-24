@@ -12,6 +12,8 @@ Disabled checks:
   declared per-endpoint; authenticated-path testing is in the specific suites.
 - positive_data_acceptance: some endpoints require non-spec headers (e.g.
   X-Device-ID) that schemathesis doesn't know to provide.
+- allow_header_conformance: Starlette emits only the first matching route's
+  method in 405 Allow headers rather than aggregating sibling routes on the same path.
 
 The `client` fixture ensures app modules are initialized (DB connection, staging/
 archive dirs) before each generated test case executes.
@@ -34,6 +36,7 @@ _cfg = SchemathesisConfig(
                 "status_code_conformance":  {"enabled": False},
                 "unsupported_method":       {"enabled": False},
                 "positive_data_acceptance": {"enabled": False},
+                "allow_header_conformance": {"enabled": False},
             })
         )
     )
